@@ -229,6 +229,8 @@ module l2_fsm(
 
     logic[1:0] ready_bits;
     logic[2:0] inval_cnt;
+    wire missing_peer_line = `CACHE_DMA_FENCE && !tag_hit &&
+        (l2_fwd_in.coh_msg == `FWD_GETS || l2_fwd_in.coh_msg == `FWD_GETM);
     wire home_invalidate = `CACHE_DMA_FENCE && l2_fwd_in.coh_msg == `FWD_INV_LLC;
     wire shared_upgrade = reqs[reqs_i].state == `SMAD || reqs[reqs_i].state == `SMADW;
     wire transient_copy = shared_upgrade
@@ -337,7 +339,7 @@ module l2_fsm(
                         next_state = RSP_INVACK;
                     end
                     `RSP_PUTACK : begin
-                        next_state = RSP_PUTACK;
+                        next_state = `CACHE_DMA_FENCE ? DECODE : RSP_PUTACK;
                     end
                     default : begin
                         next_state = DECODE;
@@ -366,7 +368,13 @@ module l2_fsm(
                 end
             end
             FWD_REQS_LOOKUP : begin
-                if ((fwd_stall || set_fwd_stall) & !clr_fwd_stall) begin
+                if (`CACHE_DMA_FENCE && l2_fwd_in.coh_msg == `FWD_PUTACK) begin
+                    if (reqs_hit_next && (reqs[reqs_i_next].state == `MIA ||
+                        reqs[reqs_i_next].state == `SIA || reqs[reqs_i_next].state == `IIA))
+                        next_state = RSP_PUTACK;
+                    else
+                        next_state = DECODE;
+                end else if ((fwd_stall || set_fwd_stall) & !clr_fwd_stall) begin
                     next_state = FWD_STALL;
                 end else if (reqs_hit_next) begin
                     next_state = FWD_HIT;
@@ -435,7 +443,9 @@ module l2_fsm(
                 end
             end
             FWD_NO_HIT : begin
-                if (home_invalidate || (`CACHE_DMA_FENCE && !tag_hit && l2_fwd_in.coh_msg != `FWD_GETS)) begin
+                if (missing_peer_line) begin
+                    next_state = DECODE;
+                end else if (home_invalidate || (`CACHE_DMA_FENCE && !tag_hit)) begin
                     if (response_ready) next_state = DECODE;
                 end else if ((l2_inval_ready_int && inval_cnt == `NUM_INVALS - 1 && response_ready) ||
                     (l2_inval_ready_int && inval_cnt == `NUM_INVALS - 1 && ready_bits[1]) ||
@@ -802,7 +812,7 @@ module l2_fsm(
             end
             RSP_PUTACK : begin
                 if (evict_stall) begin
-                    clr_evict_stall = 1'b1;
+                    clr_evict_stall = l2_req_out_ready_int;
                     case (reqs[reqs_i].cpu_msg)
                         `READ : begin
                             state_wr_data_req = `ISD;
@@ -817,11 +827,11 @@ module l2_fsm(
                             l2_req_out_o.coh_msg = `REQ_GETM;
                         end
                     endcase
-                    wr_req_state = 1'b1;
-                    wr_req_tag = 1'b1;
+                    wr_req_state = l2_req_out_ready_int;
+                    wr_req_tag = l2_req_out_ready_int;
                     tag_wr_data_req = reqs[reqs_i].tag_estall;
 
-                    wr_en_evict_way = 1'b1;
+                    wr_en_evict_way = l2_req_out_ready_int;
 `ifdef LLSC
                     if (ongoing_atomic_set_conflict_instr && reqs[reqs_atomic_i].way == evict_way_buf) begin
                         wr_data_evict_way = reqs[reqs_i].way + 2;
@@ -1021,7 +1031,7 @@ module l2_fsm(
                     l2_inval_o.hprot = hprots_buf[way_hit];
                 end
 
-                if (home_invalidate || l2_fwd_in.coh_msg != `FWD_INV_LLC) begin
+                if (!missing_peer_line && (home_invalidate || l2_fwd_in.coh_msg != `FWD_INV_LLC)) begin
                     if (!ready_bits[1]) begin
                         l2_rsp_out_valid_int = 1'b1;
                     end

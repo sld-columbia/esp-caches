@@ -496,13 +496,13 @@ module llc_process_request(
                     end
                 end
                 REQ_PUTS : begin 
-                    if (llc_rsp_out_ready_int) begin
+                    if ((`CACHE_DMA_FENCE ? llc_fwd_out_ready_int : llc_rsp_out_ready_int)) begin
                         next_state = IDLE;
                         process_done = 1'b1;
                     end
                 end
                 REQ_PUTM : begin 
-                    if (llc_rsp_out_ready_int) begin
+                    if ((`CACHE_DMA_FENCE ? llc_fwd_out_ready_int : llc_rsp_out_ready_int)) begin
                         next_state = IDLE;
                         process_done = 1'b1;
                     end
@@ -783,6 +783,24 @@ module llc_process_request(
         llc_stats_valid_int = 1'b0; 
 `endif
 
+        // An evicting owner must serve every earlier home forward before it
+        // frees its copy. The same home-to-L2 queue orders the acknowledgment.
+        if (state == REQ_PUTS || state == REQ_PUTM) begin
+            if (`CACHE_DMA_FENCE) begin
+                llc_fwd_out_o.coh_msg = `FWD_PUTACK;
+                llc_fwd_out_o.addr = llc_req_in.addr;
+                llc_fwd_out_o.req_id = llc_req_in.req_id;
+                llc_fwd_out_o.dest_id = llc_req_in.req_id;
+                llc_fwd_out_valid_int = 1'b1;
+            end else begin
+                llc_rsp_out_o.coh_msg = `RSP_PUTACK;
+                llc_rsp_out_o.addr = llc_req_in.addr;
+                llc_rsp_out_o.req_id = llc_req_in.req_id;
+                llc_rsp_out_o.dest_id = llc_req_in.req_id;
+                llc_rsp_out_valid_int = 1'b1;
+            end
+        end
+
         case (state)
             IDLE : begin  
                 dma_write_woffset = llc_dma_req_in.word_offset;
@@ -1058,11 +1076,6 @@ module llc_process_request(
                 sharers_buf_wr_data = 0; 
             end
             REQ_PUTS : begin 
-                llc_rsp_out_o.coh_msg = `RSP_PUTACK;
-                llc_rsp_out_o.addr = llc_req_in.addr; 
-                llc_rsp_out_o.req_id = llc_req_in.req_id; 
-                llc_rsp_out_o.dest_id = llc_req_in.req_id;
-                llc_rsp_out_valid_int = 1'b1; 
                 if (states_buf[way] == `SHARED || states_buf[way] == `SD) begin 
                     wr_en_sharers_buf = 1'b1; 
                     sharers_buf_wr_data = sharers_buf[way] & ~(1 << llc_req_in.req_id);
@@ -1082,11 +1095,6 @@ module llc_process_request(
 `endif
             end
             REQ_PUTM : begin 
-                llc_rsp_out_o.coh_msg = `RSP_PUTACK; 
-                llc_rsp_out_o.addr = llc_req_in.addr; 
-                llc_rsp_out_o.req_id = llc_req_in.req_id; 
-                llc_rsp_out_o.dest_id = llc_req_in.req_id;
-                llc_rsp_out_valid_int = 1'b1; 
                 if (states_buf[way] == `SHARED || states_buf[way] == `SD) begin 
                     sharers_buf_wr_data = sharers_buf[way] & ~(1 << llc_req_in.req_id);
                     wr_en_sharers_buf = 1'b1;
