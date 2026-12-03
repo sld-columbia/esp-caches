@@ -72,7 +72,10 @@ void l2_tb::l2_test()
      */
 
     // initialize
-    srand(time(NULL));
+    const char *seed = getenv("ESP_CACHE_TB_SEED");
+    const unsigned test_seed = seed ? unsigned(strtoul(seed, NULL, 0)) : 1;
+    srand(test_seed);
+    CACHE_REPORT_VAR(sc_time_stamp(), "random seed", test_seed);
 
     /*
      * Local variables
@@ -261,6 +264,7 @@ void l2_tb::l2_test()
     for (int i = 0; i < (2 * L2_WAYS); ++i) {
         if (i == L2_WAYS) addr.set_incr(1);
 
+        get_inval(addr.line);
         get_req_out(REQ_PUTS, addr.line, 0);
         wait();
 
@@ -437,8 +441,7 @@ void l2_tb::l2_test()
     l2_flush_tb.put(flush_all);
 
     for (int i = 0; i < 4; ++i) {
-        l2_req_out_t req_out = l2_req_out_tb.get();
-        addr_t tmp_addr      = req_out.addr << OFFSET_BITS;
+        const addr_t tmp_addr = take_flush_put();
         put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
         wait();
     }
@@ -521,8 +524,7 @@ void l2_tb::l2_test()
     l2_flush_tb.put(flush_all);
 
     for (int i = 0; i < L2_WAYS + 1; ++i) {
-        l2_req_out_t req_out = l2_req_out_tb.get();
-        addr_t tmp_addr      = req_out.addr << OFFSET_BITS;
+        const addr_t tmp_addr = take_flush_put();
         put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
         wait();
     }
@@ -595,8 +597,7 @@ void l2_tb::l2_test()
     l2_flush_tb.put(flush_all);
 
     for (int i = 0; i < n_reqs + 1; ++i) {
-        l2_req_out_t req_out = l2_req_out_tb.get();
-        addr_t tmp_addr      = req_out.addr << OFFSET_BITS;
+        const addr_t tmp_addr = take_flush_put();
         put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
         wait();
     }
@@ -1254,6 +1255,66 @@ void l2_tb::l2_test()
 
     flush(2 * L2_WAYS, flush_all); // 7 (addr1 set) + 8 (addr2 set) + 8 (addr3 set) + 7 (addr4 set)
 
+    CACHE_REPORT_INFO("T9) Wait for physical L1 retirement and the last flush PUTACK.");
+    const unsigned flush_window = 128 * L2_SETS * L2_WAYS;
+    addr.breakdown(addr_t(0x81001000));
+    op(READ, MISS, 0, RSP_DATA, 0, 0, WORD, addr, 0, line_of_addr(addr.line),
+       FWD_NONE, 0, 0, 0, 0, DATA);
+    put_fwd_in(FWD_INV_LLC, addr.line, 0);
+    wait(40);
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+    if (!inval_valid.read() || inval_ready.read() || inval_data.read().addr != addr.line)
+        CACHE_REPORT_ERROR("expected held native invalidation on pins", addr.line);
+    if (l2_rsp_out_tb.nb_can_get()) CACHE_REPORT_ERROR("home ACK preceded physical L1 invalidation", addr.line);
+#endif
+    get_inval(addr.line);
+    get_rsp_out(RSP_INVACK, 0, 0, addr.line, 0);
+    wait();
+    // The same probe now misses and must acknowledge without touching another line.
+    put_fwd_in(FWD_INV_LLC, addr.line, 0);
+    get_rsp_out(RSP_INVACK, 0, 0, addr.line, 0);
+    wait();
+    op(READ, MISS, 0, RSP_DATA, 0, 0, WORD, addr, 0, line_of_addr(addr.line),
+       FWD_NONE, 0, 0, 0, 0, DATA);
+    l2_flush_tb.put(flush_all);
+    wait(flush_window);
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+    if (l2_req_out_tb.nb_can_get()) CACHE_REPORT_ERROR("flush PUTS preceded private retirement", addr.line);
+#endif
+    get_inval(addr.line);
+    get_req_out(REQ_PUTS, addr.line, 0);
+    // A home probe during private SIA is answered once without repeating the retired subline.
+    put_fwd_in(FWD_INV_LLC, addr.line, 0);
+    get_rsp_out(RSP_INVACK, 0, 0, addr.line, 0);
+    for (unsigned i = 0; i < flush_window; ++i) {
+        if (flush_done.read()) CACHE_REPORT_ERROR("flush completed before PUTACK", addr.line);
+        wait();
+    }
+    put_rsp_in(RSP_PUTACK, addr.line, 0, 0);
+    for (unsigned i = 0; i < flush_window && !flush_done.read(); ++i) wait();
+    if (!flush_done.read()) CACHE_REPORT_ERROR("flush did not complete after final PUTACK", addr.line);
+#ifdef LLSC
+    // Real LR on an exclusive line reaches the XMW transient. A home asking
+    // for ownership must wait for physical invalidation before its DATA.
+    op(READ, MISS, 0, RSP_EDATA, 0, 0, WORD, addr, 0, line_of_addr(addr.line),
+       FWD_NONE, 0, 0, 0, 0, DATA);
+    l2_cpu_req_t lr;
+    lr.cpu_msg = READ_ATOMIC; lr.hsize = WORD; lr.hprot = DATA;
+    lr.addr = addr.word; lr.amo = 0;
+    l2_cpu_req_tb.put(lr);
+    get_rd_rsp(line_of_addr(addr.line)); wait();
+    put_fwd_in(FWD_GETM_LLC, addr.line, 0);
+    wait(150);
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+    if (!inval_valid.read() || inval_ready.read() || l2_rsp_out_tb.nb_can_get())
+        CACHE_REPORT_ERROR("atomic owner returned before L1 retirement", addr.line);
+#endif
+    get_inval(addr.line);
+    get_rsp_out(RSP_DATA, 0, 0, addr.line, line_of_addr(addr.line));
+    CACHE_REPORT_INFO("T9: actual LR owner retired before home DATA.");
+#endif
+    CACHE_REPORT_INFO("T9 finished: private retirement, no-hit, SIA and flush acknowledgment.");
+
     // End simulation
     sc_stop();
 }
@@ -1269,7 +1330,11 @@ inline void l2_tb::reset_l2_test()
     l2_rsp_in_tb.reset_put();
     l2_flush_tb.reset_put();
     l2_rd_rsp_tb.reset_get();
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+    inval_ready.write(false);
+#else
     l2_inval_tb.reset_get();
+#endif
     l2_req_out_tb.reset_get();
     l2_rsp_out_tb.reset_get();
     l2_bresp_tb.reset_get();
@@ -1296,11 +1361,19 @@ void l2_tb::put_cpu_req(l2_cpu_req_t &cpu_req, cpu_msg_t cpu_msg, hsize_t hsize,
     if (rpt) CACHE_REPORT_VAR(sc_time_stamp(), "CPU_REQ", cpu_req);
 }
 
+l2_req_out_t l2_tb::take_req_out()
+{
+    l2_req_out_t req;
+    while (!l2_req_out_tb.nb_can_get()) wait();
+    l2_req_out_tb.nb_get(req);
+    return req;
+}
+
 void l2_tb::get_req_out(coh_msg_t coh_msg, addr_t addr, hprot_t hprot)
 {
     l2_req_out_t req_out;
 
-    req_out = l2_req_out_tb.get();
+    req_out = take_req_out();
 
     if (req_out.coh_msg != coh_msg || req_out.hprot != hprot ||
         req_out.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO)) {
@@ -1320,9 +1393,10 @@ void l2_tb::get_rsp_out(coh_msg_t coh_msg, cache_id_t req_id, bool to_req, addr_
 {
     l2_rsp_out_t rsp_out;
 
-    rsp_out = l2_rsp_out_tb.get();
+    while (!l2_rsp_out_tb.nb_can_get()) wait();
+    l2_rsp_out_tb.nb_get(rsp_out);
 
-    if (rsp_out.coh_msg != coh_msg || (rsp_out.req_id != req_id && to_req) ||
+    if (rsp_out.coh_msg != coh_msg || (rsp_out.req_id != req_id && to_req) || rsp_out.to_req != to_req ||
         rsp_out.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
         (rsp_out.line != line && rsp_out.coh_msg == RSP_DATA)) {
 
@@ -1382,18 +1456,30 @@ void l2_tb::get_rd_rsp(line_t line)
     if (rpt) CACHE_REPORT_VAR(sc_time_stamp(), "RD_RSP", rd_rsp);
 }
 
+l2_inval_t l2_tb::take_inval()
+{
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+    inval_ready.write(true);
+    do { wait(); } while (!inval_valid.read());
+    const l2_inval_t value = inval_data.read();
+    inval_ready.write(false);
+    return value;
+#else
+    return l2_inval_tb.get();
+#endif
+}
+
 void l2_tb::get_inval(addr_t addr)
 {
-    l2_inval_t inval;
-
-    l2_inval_tb.get(inval);
-
-    if (inval.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO)) {
-        CACHE_REPORT_ERROR("get inval", inval);
-        CACHE_REPORT_ERROR("get inval gold", addr.range(TAG_RANGE_HI, SET_RANGE_LO));
+    for (unsigned i=0; i < BITS_PER_LINE / 128; ++i) {
+        l2_inval_t inval = take_inval();
+        const addr_t expected = addr + i * 16;
+        if (inval.addr != expected) {
+            CACHE_REPORT_ERROR("get inval", inval);
+            CACHE_REPORT_ERROR("get inval gold", expected);
+        }
+        if (rpt) CACHE_REPORT_VAR(sc_time_stamp(), "INVAL", inval);
     }
-
-    if (rpt) CACHE_REPORT_VAR(sc_time_stamp(), "INVAL", inval);
 }
 
 void l2_tb::get_bresp(bresp_t gold_bresp)
@@ -1476,7 +1562,7 @@ void l2_tb::op(cpu_msg_t cpu_msg, int beh, int rsp_beh, coh_msg_t rsp_msg, invac
                 get_rsp_out(RSP_DATA, fwd_id, 1, req_addr_tmp.line, fwd_line);
             }
             else if (fwd_msg == FWD_INV_LLC) {
-                // nothing to do
+                get_rsp_out(RSP_INVACK, 0, 0, req_addr_tmp.line, 0);
             }
             else if (fwd_msg == FWD_GETM_LLC) {
 
@@ -1569,6 +1655,7 @@ void l2_tb::op(cpu_msg_t cpu_msg, int beh, int rsp_beh, coh_msg_t rsp_msg, invac
             if (cpu_msg == READ || (cpu_msg == WRITE && fwd_state == SHARED)) {
                 get_inval(req_addr.line);
             }
+            get_rsp_out(RSP_INVACK, 0, 0, req_addr.line, 0);
         }
         else if (fwd_msg == FWD_GETM_LLC) {
 
@@ -1583,8 +1670,21 @@ void l2_tb::op(cpu_msg_t cpu_msg, int beh, int rsp_beh, coh_msg_t rsp_msg, invac
     wait();
 }
 
+addr_t l2_tb::take_flush_put()
+{
+    const l2_inval_t inv = take_inval();
+    for (unsigned j = 1; j < BITS_PER_LINE / 128; ++j) {
+        if (take_inval().addr != inv.addr + j * 16) CACHE_REPORT_ERROR("bad flush subline", j);
+    }
+    const l2_req_out_t req = take_req_out();
+    const addr_t addr = addr_t(req.addr) << OFFSET_BITS;
+    if (inv.addr != addr) CACHE_REPORT_ERROR("flush invalidated wrong line", inv);
+    return addr;
+}
+
 void l2_tb::op_flush(coh_msg_t coh_msg, addr_t addr)
 {
+    get_inval(addr);
     get_req_out(coh_msg, addr, 0);
 
     put_rsp_in(RSP_PUTACK, addr, 0, 0);
@@ -1598,8 +1698,7 @@ void l2_tb::flush(int n_lines, bool is_flush_all)
     l2_flush_tb.put(is_flush_all);
 
     for (int i = 0; i < n_lines; ++i) {
-        l2_req_out_t req_out = l2_req_out_tb.get();
-        addr_t tmp_addr      = req_out.addr << OFFSET_BITS;
+        const addr_t tmp_addr = take_flush_put();
         put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
         wait();
     }

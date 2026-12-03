@@ -24,9 +24,9 @@ class llc_tb : public sc_module {
 
     // Output ports
     get_initiator<llc_rsp_out_t<CACHE_ID_WIDTH>> llc_rsp_out_tb;
-    get_initiator<llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out_tb;
+    nb_get_initiator<llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out_tb;
     get_initiator<llc_fwd_out_t> llc_fwd_out_tb;
-    get_initiator<llc_mem_req_t> llc_mem_req_tb;
+    nb_get_initiator<llc_mem_req_t> llc_mem_req_tb;
     get_initiator<bool> llc_rst_tb_done_tb;
 
 #ifdef STATS_ENABLE
@@ -96,14 +96,14 @@ class llc_tb : public sc_module {
     void get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt_t invack_cnt,
                      cache_id_t req_id, cache_id_t dest_id, word_offset_t woff);
     void get_dma_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt_t invack_cnt,
-                         llc_coh_dev_id_t req_id, cache_id_t dest_id, word_offset_t woff);
+                         llc_coh_dev_id_t req_id, cache_id_t dest_id, dma_word_offset_t woff);
     void get_fwd_out(mix_msg_t coh_msg, addr_t addr, cache_id_t req_id, cache_id_t dest_id);
     void get_mem_req(bool hwrite, addr_t addr, line_t line);
     void put_mem_rsp(line_t line);
     void put_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, cache_id_t cache_id, hprot_t hprot,
                     word_offset_t woff, word_offset_t wvalid);
     void put_dma_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, llc_coh_dev_id_t cache_id,
-                        hprot_t hprot, word_offset_t woff, word_offset_t wvalid);
+                        hprot_t hprot, dma_word_offset_t woff, dma_word_offset_t wvalid);
     void put_rsp_in(coh_msg_t rsp_msg, addr_t addr, line_t line, cache_id_t req_id);
 };
 
