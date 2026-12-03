@@ -75,7 +75,7 @@
 #define HSIZE_WIDTH        3
 // TODO: HPROT_WIDTH should be 1, but that triggers a bug of the memory generator
 #define HPROT_WIDTH           2
-#define INVACK_CNT_WIDTH      (WORD_BITS + 1 < MAX_N_L2_BITS ? MAX_N_L2_BITS : WORD_BITS + 1)
+#define INVACK_CNT_WIDTH      (DMA_WORD_BITS + 1 < MAX_N_L2_BITS ? MAX_N_L2_BITS : DMA_WORD_BITS + 1)
 #define INVACK_CNT_CALC_WIDTH (INVACK_CNT_WIDTH + 1)
 #define CACHE_ID_WIDTH        MAX_N_L2_BITS
 #define LLC_COH_DEV_ID_WIDTH  MAX_N_LLC_BITS
@@ -237,6 +237,14 @@
 #define RSP_INVACK   2
 #define RSP_DATA_DMA 3
 #define RSP_PUTACK   3
+
+// Ordered DMA terminal fence. Both codes live only on the DMA-only LLC
+// channels: LLC_DMA_FENCE_REQ is a mix_msg_t (3 bit) value on llc_dma_req_in
+// (0 is REQ_GETS, never legal on the DMA request channel), LLC_DMA_FENCE_ACK
+// is a coh_msg_t (2 bit) value on llc_dma_rsp_out (1 is RSP_EDATA, never
+// emitted on the DMA response channel, which only carries RSP_DATA_DMA = 3).
+#define LLC_DMA_FENCE_REQ 0
+#define LLC_DMA_FENCE_ACK 1
 
 #define BRESP_OKAY   0
 #define BRESP_EXOKAY 1

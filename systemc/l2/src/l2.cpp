@@ -85,7 +85,10 @@ void l2::ctrl()
                         flush_way = 0;
                     }
                 }
-                else {
+                else if (reqs_cnt == N_REQS) {
+                    // All sets visited AND every PUTS/PUTM issued by the flush
+                    // has been acknowledged (FWD_PUTACK): only then is the
+                    // flush reported as done.
                     flush_set     = 0;
                     flush_way     = 0;
                     ongoing_flush = false;
@@ -108,6 +111,17 @@ void l2::ctrl()
 
                 do_cpu_req = true;
             }
+        }
+
+        // A capable home always sends PUTACK on the forward plane. An
+        // independently routed response could overtake an owner's GETS/GETM.
+        const bool ordered_putack = do_fwd && fwd_in.coh_msg == FWD_PUTACK;
+        if (ordered_putack) {
+            do_fwd = false;
+            do_rsp = true;
+            fwd_stall_ended = false;
+            rsp_in.addr = fwd_in.addr;
+            rsp_in.coh_msg = RSP_PUTACK;
         }
 
         if (do_flush) {}
@@ -281,6 +295,10 @@ void l2::ctrl()
                 case RSP_PUTACK: {
                     RSP_PUTACK_ALL;
 
+                    const reqs_buf_t &entry = reqs[reqs_hit_i];
+                    if (!ordered_putack || entry.tag != line_br.tag || entry.set != line_br.set ||
+                        (entry.state != MIA && entry.state != SIA && entry.state != IIA))
+                        break;
                     if (evict_stall) {
 
                         unstable_state_t state_tmp;
@@ -367,10 +385,9 @@ void l2::ctrl()
                     case SMADW: {
                         FWD_HIT_SMADX;
 
-                        if (fwd_in.coh_msg == FWD_INV)
-                            send_rsp_out(RSP_INVACK, fwd_in.req_id, 1, fwd_in.addr, 0);
-
                         send_inval(fwd_in.addr, reqs[reqs_hit_i].hprot);
+                        const bool to_peer = fwd_in.coh_msg == FWD_INV;
+                        send_rsp_out(RSP_INVACK, fwd_in.req_id, to_peer, fwd_in.addr, 0);
 
                         reqs[reqs_hit_i].state -= 4; // TODO remove hardcoding, also in other places
 
@@ -392,7 +409,9 @@ void l2::ctrl()
                         }
                         else {
 
-                            if (fwd_in.coh_msg == FWD_GETM)
+                            if (fwd_in.coh_msg == FWD_INV_LLC)
+                                send_rsp_out(RSP_INVACK, 0, 0, fwd_in.addr, 0);
+                            else if (fwd_in.coh_msg == FWD_GETM)
                                 send_rsp_out(RSP_DATA, fwd_in.req_id, 1, fwd_in.addr,
                                              reqs[reqs_hit_i].line); // to requestor
                             else
@@ -410,6 +429,8 @@ void l2::ctrl()
 
                         if (fwd_in.coh_msg == FWD_INV)
                             send_rsp_out(RSP_INVACK, fwd_in.req_id, 1, fwd_in.addr, 0);
+                        else if (fwd_in.coh_msg == FWD_INV_LLC)
+                            send_rsp_out(RSP_INVACK, 0, 0, fwd_in.addr, 0); // to LLC
 
                         reqs[reqs_hit_i].state = IIA;
 
@@ -420,15 +441,17 @@ void l2::ctrl()
 #ifdef LLSC
                     case XMW: {
                         FWD_HIT_XMW;
-                        if (fwd_in.coh_msg == FWD_GETS || fwd_in.coh_msg == FWD_GETM)
-                            send_rsp_out(RSP_DATA, fwd_in.req_id, 1, fwd_in.addr,
-                                         reqs[reqs_hit_i].line);
-                        else
+                        if (fwd_in.coh_msg == FWD_GETS) {
+                            send_rsp_out(RSP_DATA, fwd_in.req_id, 1, fwd_in.addr, reqs[reqs_hit_i].line);
                             send_rsp_out(RSP_DATA, 0, 0, fwd_in.addr, reqs[reqs_hit_i].line);
-
-                        if (fwd_in.coh_msg == FWD_GETS)
-                            send_rsp_out(RSP_DATA, fwd_in.req_id, 0, fwd_in.addr,
-                                         reqs[reqs_hit_i].line);
+                        }
+                        else {
+                            send_inval(fwd_in.addr, reqs[reqs_hit_i].hprot);
+                            const bool inv = fwd_in.coh_msg == FWD_INV || fwd_in.coh_msg == FWD_INV_LLC;
+                            const bool to_peer = fwd_in.coh_msg == FWD_INV || fwd_in.coh_msg == FWD_GETM;
+                            send_rsp_out(inv ? RSP_INVACK : RSP_DATA, fwd_in.req_id, to_peer,
+                                         fwd_in.addr, inv ? line_t(0) : reqs[reqs_hit_i].line);
+                        }
 
                         reqs[reqs_hit_i].state = INVALID;
                         reqs_cnt++;
@@ -440,7 +463,6 @@ void l2::ctrl()
                                      reqs[reqs_hit_i].hprot, SHARED, reqs_hit_i);
                         }
                         else {
-                            send_inval(fwd_in.addr, reqs[reqs_hit_i].hprot);
                             states.port1[0][(reqs[reqs_hit_i].set << L2_WAY_BITS) +
                                             reqs[reqs_hit_i].way] = INVALID;
                         }
@@ -448,15 +470,23 @@ void l2::ctrl()
                     }
 #endif
 
-                    default: FWD_HIT_DEFAULT;
+                    default:
+                        FWD_HIT_DEFAULT;
+                        // No valid copy is held in any other transient state:
+                        // an LLC recall invalidation is still acknowledged so
+                        // the home pending bitmap can always drain.
+                        if (fwd_in.coh_msg == FWD_INV_LLC)
+                            send_rsp_out(RSP_INVACK, 0, 0, fwd_in.addr, 0);
                 }
             }
             else {
 
+                const bool hit = tag_buf[way_hit] == line_br.tag && state_buf[way_hit] != INVALID;
                 switch (fwd_in.coh_msg) {
 
                     case FWD_GETS: {
                         // FWD_NOHIT_GETS;
+                        if (!hit) break; // Never return data from a different tag.
 
                         for (int i = 0; i < 2; i++) {
                             send_rsp_out(RSP_DATA, fwd_in.req_id, is_to_req[i], fwd_in.addr,
@@ -471,12 +501,13 @@ void l2::ctrl()
 
                     case FWD_GETM: {
                         FWD_NOHIT_GETM;
+                        if (!hit) break;
 
-                        if (!ongoing_flush) send_inval(fwd_in.addr, hprot_buf[way_hit]);
+                        if (hit) send_inval(fwd_in.addr, hprot_buf[way_hit]);
 
                         send_rsp_out(RSP_DATA, fwd_in.req_id, 1, fwd_in.addr, line_buf[way_hit]);
 
-                        states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
+                        if (hit) states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
 
                         break;
                     }
@@ -484,11 +515,11 @@ void l2::ctrl()
                     case FWD_INV: {
                         FWD_NOHIT_INV;
 
-                        if (!ongoing_flush) send_inval(fwd_in.addr, hprot_buf[way_hit]);
+                        if (hit) send_inval(fwd_in.addr, hprot_buf[way_hit]);
 
                         send_rsp_out(RSP_INVACK, fwd_in.req_id, 1, fwd_in.addr, 0);
 
-                        states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
+                        if (hit) states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
 
                         break;
                     }
@@ -497,25 +528,34 @@ void l2::ctrl()
                     {
                         FWD_NOHIT_GETM_LLC;
 
-                        if (!ongoing_flush) send_inval(fwd_in.addr, hprot_buf[way_hit]);
+                        if (hit) send_inval(fwd_in.addr, hprot_buf[way_hit]);
 
-                        if (state_buf[way_hit] == EXCLUSIVE)
+                        if (!hit || state_buf[way_hit] == EXCLUSIVE)
                             send_rsp_out(RSP_INVACK, 0, 0, fwd_in.addr, 0);
                         else
                             send_rsp_out(RSP_DATA, 0, 0, fwd_in.addr, line_buf[way_hit]);
 
-                        states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
+                        if (hit) states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
 
                         break;
                     }
 
-                    case FWD_INV_LLC: // same as FWD_INV but don't send invack
+                    case FWD_INV_LLC: // LLC recall of a shared line: invack to LLC
                     {
                         FWD_NOHIT_INV_LLC;
 
-                        if (!ongoing_flush) send_inval(fwd_in.addr, hprot_buf[way_hit]);
+                        // On a tag miss (line already evicted, its L1
+                        // invalidation was issued at eviction time through the
+                        // same blocking channel) no way is touched and no new
+                        // invalidation is issued, but the home still gets
+                        // exactly one invack.
+                        if (hit) {
+                            send_inval(fwd_in.addr, hprot_buf[way_hit]);
+                            states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
+                        }
 
-                        states.port1[0][(line_br.set << L2_WAY_BITS) + way_hit] = INVALID;
+                        // Sent strictly after the (blocking) L1 invalidation
+                        send_rsp_out(RSP_INVACK, 0, 0, fwd_in.addr, 0);
 
                         break;
                     }
@@ -546,6 +586,7 @@ void l2::ctrl()
 
                 line_addr_t line_addr_tmp = (tag_buf[flush_way] << L2_SET_BITS) | (flush_set);
 
+                send_inval(line_addr_tmp, hprot_buf[flush_way]);
                 states.port1[0][(flush_set << L2_WAY_BITS) + flush_way] = INVALID;
 
                 unstable_state_t state_tmp;
@@ -951,6 +992,7 @@ void l2::ctrl()
 
 inline void l2::reset_io()
 {
+    dma_fence_capable.write(true);
 
     /* Reset put-get channels */
     l2_cpu_req.reset_get();
@@ -1153,9 +1195,17 @@ void l2::send_inval(line_addr_t addr_inval, hprot_t hprot_inval)
 {
     SEND_INVAL;
     l2_inval_t inval_out;
-    inval_out.addr  = addr_inval;
+    const addr_t base = addr_t(addr_inval) << OFFSET_BITS;
     inval_out.hprot = hprot_inval;
-    l2_inval.put(inval_out);
+    // The private L1 has 16-byte lines. This port handshakes on retirement.
+    for (unsigned i = 0; i < BITS_PER_LINE / 128; ++i) {
+        inval_out.addr = base + i * 16;
+        while (!l2_inval.nb_can_put()) wait();
+        l2_inval.nb_put(inval_out);
+        // The pin initiator posts VALID. After a clock, an occupied output
+        // can accept another token only when its physical consumer is ready.
+        do { wait(); } while (!l2_inval.nb_can_put());
+    }
 }
 
 void l2::send_bresp(bresp_t resp)

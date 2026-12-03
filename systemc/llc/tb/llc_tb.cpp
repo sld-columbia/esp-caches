@@ -74,7 +74,10 @@ void llc_tb::llc_test()
      */
 
     // initialize
-    srand(time(NULL));
+    const char *seed = getenv("ESP_CACHE_TB_SEED");
+    const unsigned test_seed = seed ? unsigned(strtoul(seed, NULL, 0)) : 1;
+    srand(test_seed);
+    CACHE_REPORT_VAR(sc_time_stamp(), "random seed", test_seed);
 
     /*
      * Local variables
@@ -403,7 +406,10 @@ void llc_tb::llc_test()
     // GetS + Data. SD -> S -> S. Sharers 01. Instr
     put_req_in(FWD_GETS, addr.line, 0, 1, INSTR, 0, 0);
 
-    op_rsp(RSP_DATA, addr, 0xabcd0e0f0, 1);
+    wait(250);
+    op_rsp(RSP_DATA, addr, 0xbad00bad, 1); // The requester did not own the SD line.
+    wait(250);
+    op_rsp(RSP_DATA, addr, 0xabcd0e0f0, 0);
 
     get_rsp_out(RSP_DATA, addr.line, 0xabcd0e0f0, 0, 1, 0, 0);
 
@@ -415,7 +421,7 @@ void llc_tb::llc_test()
     // GetM + Data. SD -> V -> M. Owner 0.
     put_req_in(FWD_GETM, addr.line, 0, 0, DATA, 0, 0);
 
-    op_rsp(RSP_DATA, addr, 0xabcd0e0f0, 0);
+    op_rsp(RSP_DATA, addr, 0xabcd0e0f0, 2);
 
     get_rsp_out(RSP_DATA, addr.line, 0xabcd0e0f0, 0, 0, 0, 0);
 
@@ -998,6 +1004,165 @@ void llc_tb::llc_test()
 
     // op_dma(DMA_WRITE, VALID, 0, 0, addr, null, line_of_addr(addr.line), 1024, 0, 0, 0, 0);
 
+    /************************************************************/
+    /* DMA terminal fence and acknowledged shared-line recall   */
+
+    CACHE_REPORT_INFO("T11) DMA terminal fence and acknowledged recall.");
+
+    reset_dut(is_reset);
+
+    addr = addr_base;
+
+    {
+        const llc_coh_dev_id_t fence_id = 5;
+        invack_cnt_t fence_info         = 1;
+        invack_cnt_t rd_info            = 0;
+        line_t rd_len                   = 0;
+
+        rd_info[0]                 = 1;
+        rd_info.range(DMA_WORD_BITS, 1) = DMA_WORDS_PER_LINE - 1;
+        rd_len.range(BITS_PER_LINE - 1, BITS_PER_LINE - ADDR_BITS) = DMA_WORDS_PER_LINE;
+
+        CACHE_REPORT_INFO("T11.0) Fence on idle LLC: one ack to the originating requester.");
+
+        put_dma_req_in(LLC_DMA_FENCE_REQ, addr.line, 0x1234, fence_id, 0, 0, 0);
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK, addr.line, 0x1234, fence_info, fence_id, 0, 0);
+
+        CACHE_REPORT_INFO("T11.1) DMA read on SHARED line waits for the sharer invack.");
+
+        // I -> S, sharer is cache 0
+        op(REQ_GETS, INVALID, 0, addr, null, 0, line_of_addr(addr.line), 0, 0, 0, 0, INSTR);
+
+        put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+        get_fwd_out(FWD_INV_LLC, addr.line, 0, 0);
+
+        // invack from a cache that is not a pending sharer must not satisfy
+        put_rsp_in(RSP_INVACK, addr.line, 0, 1);
+        wait(50);
+        if (llc_dma_rsp_out_tb.nb_can_get())
+            CACHE_REPORT_ERROR("DMA response before sharer invack", 1);
+
+        // invack from the real sharer completes the recall
+        put_rsp_in(RSP_INVACK, addr.line, 0, 0);
+        get_dma_rsp_out(RSP_DATA_DMA, addr.line, line_of_addr(addr.line), rd_info, fence_id, 0, 0);
+
+        CACHE_REPORT_INFO("T11.2) Late duplicate invack is ignored; write, fence, read back.");
+
+        put_rsp_in(RSP_INVACK, addr.line, 0, 0);
+        wait(10);
+
+        // single full-line write burst (hprot = 1 marks the last beat), fence right behind
+        put_dma_req_in(REQ_DMA_WRITE_BURST, addr.line, 0xf00d, fence_id, 1, 0, DMA_WORDS_PER_LINE - 1);
+        wait();
+        put_dma_req_in(LLC_DMA_FENCE_REQ, addr.line, 0, fence_id, 0, 0, 0);
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK, addr.line, 0, fence_info, fence_id, 0, 0);
+
+        // the write is committed and the duplicate invack did not disturb the line
+        put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+        get_dma_rsp_out(RSP_DATA_DMA, addr.line, 0xf00d, rd_info, fence_id, 0, 0);
+
+        // Drive offsets as supplied by the VHDL serializer, including the upper
+        // 32-bit half of an RV64 word and the last 32-bit lane of the cache line.
+        line_t golden_line = 0xf00d;
+        for (int lane=0; lane<DMA_WORDS_PER_LINE; ++lane) {
+            line_t payload = ~line_t(0);
+            payload.range(32*lane+31,32*lane)=0x21534900u+lane;
+            golden_line.range(32*lane+31,32*lane)=0x21534900u+lane;
+            put_dma_req_in(REQ_DMA_WRITE_BURST,addr.line,payload,fence_id,1,lane,0);
+            wait();
+            put_dma_req_in(REQ_DMA_READ_BURST,addr.line,rd_len,fence_id,0,0,0);
+            get_dma_rsp_out(RSP_DATA_DMA,addr.line,golden_line,rd_info,fence_id,0,0);
+            line_t single = 0;
+            single.range(BITS_PER_LINE-1,BITS_PER_LINE-ADDR_BITS)=1;
+            put_dma_req_in(REQ_DMA_READ_BURST,addr.line,single,fence_id,0,lane,0);
+            get_dma_rsp_out(RSP_DATA_DMA,addr.line,golden_line,1,fence_id,0,lane);
+        }
+        // Make cache 2 the M owner. Neither a clean ack from that owner nor
+        // another cache's DATA can satisfy the outstanding dirty return.
+        op(REQ_GETM, VALID, 0, addr, null, 0, golden_line, 0, 0, 2, 0, DATA);
+        put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+        get_fwd_out(FWD_GETM_LLC, addr.line, 2, 2);
+        put_rsp_in(RSP_INVACK, addr.line, 0, 2); wait(10);
+        put_rsp_in(RSP_EDATA, addr.line, 0xbad0, 2); wait(10);
+        put_rsp_in(RSP_DATA, addr.line, 0xbad1, 3); wait(300);
+        if (llc_dma_rsp_out_tb.nb_can_get()) CACHE_REPORT_ERROR("M returned without owner DATA", addr.line);
+        put_rsp_in(RSP_DATA, addr.line, 0xcafe, 2);
+        get_dma_rsp_out(RSP_DATA_DMA, addr.line, 0xcafe, rd_info, fence_id, 0, 0);
+        wait(); put_rsp_in(RSP_DATA, addr.line, 0xbad2, 2); wait(300);
+
+        // Stall an owner downgrade and interleave it with an SD DMA recall.
+        op(REQ_GETS, VALID, 0, addr, null, 0, 0xcafe, 0, 0, 0, 0, DATA);
+        op(REQ_GETS, EXCLUSIVE, 0, addr, null, 0, 0xcafe, 0, 0, 1, 0, DATA);
+        put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+        get_fwd_out(FWD_INV_LLC, addr.line, 0, 0); wait();
+        get_fwd_out(FWD_INV_LLC, addr.line, 1, 1);
+        put_rsp_in(RSP_INVACK, addr.line, 0, 1); wait(50);
+        put_rsp_in(RSP_DATA, addr.line, 0xcab1, 0); wait(300);
+        if (llc_dma_rsp_out_tb.nb_can_get()) CACHE_REPORT_ERROR("SD returned before owner's clean ACK", addr.line);
+        put_rsp_in(RSP_INVACK, addr.line, 0, 0);
+        get_dma_rsp_out(RSP_DATA_DMA, addr.line, 0xcab1, rd_info, fence_id, 0, 0);
+        // Occupy the real forward output while an evicting owner sends PUT.
+        // The home must keep its eviction ACK on the ordered forward path.
+        line_t retained = 0xcab1;
+        for (unsigned which = 0; which < 4; ++which) {
+            const bool dirty = which & 1;
+            const bool getm  = which & 2;
+            op(dirty ? REQ_GETM : REQ_GETS, VALID, 0, addr, null, 0, retained, 0, 0, 0, 0, DATA);
+            if (dirty) retained.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32) = 0x92c40000u + which;
+            put_req_in(getm ? REQ_GETM : REQ_GETS, addr.line, 0, 1, DATA, 0, 0);
+            wait(40);
+            put_req_in(dirty ? REQ_PUTM : REQ_PUTS, addr.line, dirty ? retained : line_t(0), 0,
+                       DATA, 0, 0);
+            wait(80);
+            if (llc_rsp_out_tb.nb_can_get())
+                CACHE_REPORT_ERROR("eviction ACK overtook held forward", addr.line);
+            get_fwd_out(getm ? FWD_GETM : FWD_GETS, addr.line, 1, 0);
+            wait();
+            get_fwd_out(FWD_PUTACK, addr.line, 0, 0);
+            wait();
+            put_dma_req_in(REQ_DMA_WRITE_BURST, addr.line, 0x50ac0000u + which, fence_id, 1, 0, 0);
+            if (getm) {
+                get_fwd_out(FWD_GETM_LLC, addr.line, 1, 1);
+                put_rsp_in(RSP_DATA, addr.line, retained, 1);
+            }
+            else {
+                get_fwd_out(FWD_INV_LLC, addr.line, 1, 1);
+                put_rsp_in(RSP_INVACK, addr.line, 0, 1);
+                wait();
+                put_rsp_in(RSP_DATA, addr.line, retained, 0);
+            }
+            put_dma_req_in(LLC_DMA_FENCE_REQ, addr.line, 0, fence_id, 0, 0, 0);
+            get_dma_rsp_out(LLC_DMA_FENCE_ACK, addr.line, 0, fence_info, fence_id, 0, 0);
+            wait();
+            retained.range(31, 0) = 0x50ac0000u + which;
+            put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+            get_dma_rsp_out(RSP_DATA_DMA, addr.line, retained, rd_info, fence_id, 0, 0);
+            wait();
+        }
+        CACHE_REPORT_INFO(
+            "T11: ordered clean/dirty ownership forwards, partial DMA and terminal ACK.");
+    }
+
+    CACHE_REPORT_INFO("=== T11 completed ===");
+    CACHE_REPORT_INFO("T12) Ordinary CPU miss recalls both live sharers before directory replacement.");
+    reset_dut(is_reset);
+    addr = addr_base;
+    for (int way=0; way<LLC_WAYS; ++way) {
+        op(REQ_GETS, INVALID, 0, addr, null, 0, line_of_addr(addr.line), 0, 0, 0, 0, INSTR);
+        if (way == 0) op(REQ_GETS, SHARED, 0, addr, null, 0, line_of_addr(addr.line), 0, 0, 1, 0, INSTR);
+        addr.tag_incr(1);
+    }
+    put_req_in(REQ_GETS, addr.line, 0, 3, INSTR, 0, 0);
+    get_fwd_out(FWD_INV_LLC, addr_base.line, 0, 0); wait();
+    get_fwd_out(FWD_INV_LLC, addr_base.line, 1, 1);
+    put_rsp_in(RSP_INVACK, addr_base.line, 0, 0); wait(40);
+    put_rsp_in(RSP_INVACK, addr_base.line, 0, 0); wait(300);
+    if (llc_mem_req_tb.nb_can_get()) CACHE_REPORT_ERROR("directory victim reused after duplicate ACK", addr.line);
+    put_rsp_in(RSP_INVACK, addr_base.line, 0, 1);
+    get_mem_req(LLC_READ, addr.line, 0); wait(); put_mem_rsp(line_of_addr(addr.line));
+    get_rsp_out(RSP_DATA, addr.line, line_of_addr(addr.line), 0, 3, 0, 0);
+    CACHE_REPORT_INFO("=== T12 completed ===");
+
     // End simulation
     sc_stop();
 }
@@ -1145,13 +1310,13 @@ void llc_tb::op(mix_msg_t coh_msg, llc_state_t state, bool evict, addr_breakdown
             break;
 
         case REQ_PUTS:
-            out_plane = RSP_PLANE;
-            out_msg   = RSP_PUTACK;
+            out_plane = FWD_PLANE;
+            out_msg   = FWD_PUTACK;
             break;
 
         case REQ_PUTM:
-            out_plane = RSP_PLANE;
-            out_msg   = RSP_PUTACK;
+            out_plane = FWD_PLANE;
+            out_msg   = FWD_PUTACK;
             break;
 
         default: CACHE_REPORT_INFO("ERROR: This request type is undefined.");
@@ -1182,52 +1347,28 @@ void llc_tb::op_dma(mix_msg_t coh_msg, llc_state_t state, bool evict, bool dirty
                     line_t rsp_line, line_t evict_line, sharers_t sharers, owner_t owner,
                     bool stall)
 {
-    line_t wlength;
-    bool done                 = false;
-    word_offset_t init_offset = 0;
-    init_offset               = req_addr.w_off;
-
+    const unsigned wlength = (coh_msg == REQ_DMA_READ_BURST ? req_line : rsp_line).to_uint();
+    const unsigned init_offset = req_addr.w_off * (BYTES_PER_WORD / 4);
+    const unsigned llength = (wlength + init_offset + DMA_WORDS_PER_LINE - 1) / DMA_WORDS_PER_LINE;
     if (coh_msg == REQ_DMA_READ_BURST) {
-        word_t word = (req_line.range(ADDR_BITS - 1, 0).to_uint() * 4 + (BYTES_PER_WORD - 4)) /
-            BYTES_PER_WORD;
-        req_line                                                     = 0;
-        req_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - ADDR_BITS) = word;
-        wlength                                                      = word;
+        req_line = 0;
+        req_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - ADDR_BITS) = wlength;
     }
-    else if (coh_msg == REQ_DMA_WRITE_BURST) {
-        wlength = (rsp_line * ((1 << WORD_BITS) * (1 << BYTE_BITS) / 4) + (BYTES_PER_WORD - 4)) /
-            BYTES_PER_WORD;
-    }
-
-    word_t llength = (word_t)((wlength + init_offset + WORDS_PER_LINE - 1) / WORDS_PER_LINE);
-    word_offset_t wvalid;
+    unsigned remaining = wlength;
 
     CACHE_REPORT_VAR(sc_time_stamp(), "wlength", wlength);
     CACHE_REPORT_VAR(sc_time_stamp(), "llength", llength);
 
     for (int i = 0; i < llength; i++) {
 
-        if (i == llength - 1) done = true;
-
-        // req in
-        if (coh_msg == REQ_DMA_WRITE_BURST || !i) {
-
-            if (coh_msg == REQ_DMA_READ_BURST) wvalid = 0;
-
-            else if (llength == 1)
-                wvalid = wlength - 1;
-
-            else if (i == 0)
-                wvalid = WORDS_PER_LINE - 1 - req_addr.w_off;
-
-            else if (i == llength - 1)
-                wvalid = (init_offset + wlength) % WORDS_PER_LINE - 1;
-
-            else
-                wvalid = WORDS_PER_LINE - 1;
-
-            put_dma_req_in(coh_msg, req_addr.line, req_line, 0, done, req_addr.w_off, wvalid);
-        }
+        const bool done = i == llength-1;
+        const unsigned offset = i == 0 ? init_offset : 0;
+        const unsigned lanes = std::min(remaining, unsigned(DMA_WORDS_PER_LINE) - offset);
+        const dma_word_offset_t wvalid = lanes-1;
+        if (coh_msg == REQ_DMA_WRITE_BURST || i == 0)
+            put_dma_req_in(coh_msg, req_addr.line, req_line, 0, done, offset,
+                           coh_msg == REQ_DMA_READ_BURST ? dma_word_offset_t(0) : wvalid);
+        remaining -= lanes;
 
         // end of stall
         if (stall) {
@@ -1245,6 +1386,13 @@ void llc_tb::op_dma(mix_msg_t coh_msg, llc_state_t state, bool evict, bool dirty
                     for (int i = 0; i < MAX_N_L2; i++) {
                         if ((sharers & (1 << i)) != 0) {
                             get_fwd_out(FWD_INV_LLC, evict_addr.line, i, i);
+                            wait();
+                        }
+                    }
+                    // every clean sharer returns a home-directed invack
+                    for (int i = 0; i < MAX_N_L2; i++) {
+                        if ((sharers & (1 << i)) != 0) {
+                            put_rsp_in(RSP_INVACK, evict_addr.line, 0, i);
                             wait();
                         }
                     }
@@ -1282,7 +1430,7 @@ void llc_tb::op_dma(mix_msg_t coh_msg, llc_state_t state, bool evict, bool dirty
             put_mem_rsp(rsp_line);
         }
 
-        if (coh_msg == DMA_WRITE && wvalid != WORDS_PER_LINE - 1 && state == INVALID) {
+        if (coh_msg == DMA_WRITE && wvalid != DMA_WORDS_PER_LINE - 1 && state == INVALID) {
             get_mem_req(LLC_READ, req_addr.line, 0);
             wait();
             put_mem_rsp(0);
@@ -1291,21 +1439,9 @@ void llc_tb::op_dma(mix_msg_t coh_msg, llc_state_t state, bool evict, bool dirty
         invack_cnt_t invack_cnt;
         invack_cnt[0] = done;
 
-        if (llength == 1) invack_cnt.range(WORD_BITS, 1) = wlength - 1;
-
-        else if (i == 0)
-            invack_cnt.range(WORD_BITS, 1) = WORDS_PER_LINE - 1 - req_addr.w_off;
-
-        else if (i == llength - 1)
-            invack_cnt.range(WORD_BITS, 1) = (init_offset + wlength) % WORDS_PER_LINE - 1;
-
-        else
-            invack_cnt.range(WORD_BITS, 1) = WORDS_PER_LINE - 1;
-
-        // rsp data to accelerator
+        invack_cnt.range(DMA_WORD_BITS, 1) = wvalid;
         if (coh_msg == DMA_READ)
-            get_dma_rsp_out(RSP_DATA_DMA, req_addr.line, rsp_line, invack_cnt, 0, 0,
-                            req_addr.w_off);
+            get_dma_rsp_out(RSP_DATA_DMA, req_addr.line, rsp_line, invack_cnt, 0, 0, offset);
 
         // update address to the next line (add 16 bytes)
         req_addr.set_incr(1);
@@ -1325,7 +1461,8 @@ void llc_tb::get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt
 {
     llc_rsp_out_t<CACHE_ID_WIDTH> rsp_out;
 
-    llc_rsp_out_tb.get(rsp_out);
+    while (!llc_rsp_out_tb.nb_can_get()) wait();
+    llc_rsp_out_tb.nb_get(rsp_out);
 
     if (rsp_out.coh_msg != coh_msg || rsp_out.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
         rsp_out.line != line || rsp_out.invack_cnt != invack_cnt || rsp_out.req_id != req_id ||
@@ -1350,11 +1487,13 @@ void llc_tb::get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt
 }
 
 void llc_tb::get_dma_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt_t invack_cnt,
-                             llc_coh_dev_id_t req_id, cache_id_t dest_id, word_offset_t woff)
+                             llc_coh_dev_id_t req_id, cache_id_t dest_id, dma_word_offset_t woff)
 {
     llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH> rsp_out;
 
-    llc_dma_rsp_out_tb.get(rsp_out);
+    while (!llc_dma_rsp_out_tb.nb_can_get()) wait();
+    llc_dma_rsp_out_tb.nb_get(rsp_out);
+    wait(); // The nonblocking Cadence channel permits one dequeue per cycle.
 
     if (rsp_out.coh_msg != coh_msg || rsp_out.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
         rsp_out.line != line || rsp_out.invack_cnt != invack_cnt || rsp_out.req_id != req_id ||
@@ -1403,7 +1542,8 @@ void llc_tb::get_mem_req(bool hwrite, addr_t addr, line_t line)
 {
     llc_mem_req_t mem_req;
 
-    mem_req = llc_mem_req_tb.get();
+    while (!llc_mem_req_tb.nb_can_get()) wait();
+    llc_mem_req_tb.nb_get(mem_req);
 
     if (mem_req.hwrite != hwrite || mem_req.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
         mem_req.line != line) {
@@ -1450,7 +1590,7 @@ void llc_tb::put_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, cache_id_t 
 }
 
 void llc_tb::put_dma_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, llc_coh_dev_id_t req_id,
-                            hprot_t hprot, word_offset_t woff, word_offset_t wvalid)
+                            hprot_t hprot, dma_word_offset_t woff, dma_word_offset_t wvalid)
 {
     llc_dma_req_in_t<LLC_COH_DEV_ID_WIDTH> req_in;
     req_in.coh_msg     = coh_msg;

@@ -60,6 +60,7 @@ class l2 : public sc_module {
 #endif
 
     // Other signals
+    sc_out<bool> dma_fence_capable;
     sc_out<bool> flush_done;
 
     // Input ports
@@ -70,7 +71,7 @@ class l2 : public sc_module {
 
     // Output ports
     put_initiator<l2_rd_rsp_t> l2_rd_rsp;
-    put_initiator<l2_inval_t> l2_inval;
+    nb_put_initiator<l2_inval_t> l2_inval;
     put_initiator<bresp_t> l2_bresp;
     nb_put_initiator<l2_req_out_t> l2_req_out;
     nb_put_initiator<l2_rsp_out_t> l2_rsp_out;
@@ -103,7 +104,7 @@ class l2 : public sc_module {
         asserts("asserts"), bookmark("bookmark")
 #endif
         ,
-        flush_done("flush_done"), l2_cpu_req("l2_cpu_req"), l2_fwd_in("l2_fwd_in"),
+        dma_fence_capable("dma_fence_capable"), flush_done("flush_done"), l2_cpu_req("l2_cpu_req"), l2_fwd_in("l2_fwd_in"),
         l2_rsp_in("l2_rsp_in"), l2_flush("l2_flush"), l2_rd_rsp("l2_rd_rsp"), l2_inval("l2_inval"),
         l2_bresp("l2_bresp"), l2_req_out("l2_req_out"), l2_rsp_out("l2_rsp_out")
 #ifdef STATS_ENABLE

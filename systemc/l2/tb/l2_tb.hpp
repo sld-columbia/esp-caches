@@ -30,10 +30,17 @@ class l2_tb : public sc_module {
 
     // Output ports
     get_initiator<l2_rd_rsp_t> l2_rd_rsp_tb;
+#if !defined(TLM_SIM) && !defined(__CARGO__)
+#define ESP_L2_TB_PIN_RETIREMENT
+    sc_out<bool> inval_ready;
+    sc_in<bool> inval_valid;
+    sc_in<l2_inval_t> inval_data;
+#else
     get_initiator<l2_inval_t> l2_inval_tb;
+#endif
     get_initiator<bresp_t> l2_bresp_tb;
-    get_initiator<l2_req_out_t> l2_req_out_tb;
-    get_initiator<l2_rsp_out_t> l2_rsp_out_tb;
+    nb_get_initiator<l2_req_out_t> l2_req_out_tb;
+    nb_get_initiator<l2_rsp_out_t> l2_rsp_out_tb;
 
 #ifdef STATS_ENABLE
     get_initiator<bool> l2_stats_tb;
@@ -64,7 +71,9 @@ class l2_tb : public sc_module {
         l2_rsp_in_tb.clk_rst(clk, rst);
         l2_flush_tb.clk_rst(clk, rst);
         l2_rd_rsp_tb.clk_rst(clk, rst);
+#ifndef ESP_L2_TB_PIN_RETIREMENT
         l2_inval_tb.clk_rst(clk, rst);
+#endif
         l2_bresp_tb.clk_rst(clk, rst);
         l2_req_out_tb.clk_rst(clk, rst);
         l2_rsp_out_tb.clk_rst(clk, rst);
@@ -92,6 +101,9 @@ class l2_tb : public sc_module {
     // word_t rand_word();
     void put_cpu_req(l2_cpu_req_t &cpu_req, cpu_msg_t cpu_msg, hsize_t hsize, addr_t addr,
                      word_t word, hprot_t hprot);
+    addr_t take_flush_put();
+    l2_inval_t take_inval();
+    l2_req_out_t take_req_out();
     void get_req_out(coh_msg_t coh_msg, addr_t addr, hprot_t hprot);
     void get_rsp_out(coh_msg_t coh_msg, cache_id_t req_id, bool to_req, addr_t addr, line_t line);
     void put_fwd_in(mix_msg_t coh_msg, addr_t addr, cache_id_t req_id);

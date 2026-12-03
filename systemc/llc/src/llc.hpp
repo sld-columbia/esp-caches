@@ -73,16 +73,17 @@ class llc : public sc_module {
 
     // Input ports
     nb_get_initiator<llc_req_in_t<CACHE_ID_WIDTH>> llc_req_in;
-    nb_get_initiator<llc_req_in_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_req_in;
+    nb_get_initiator<llc_dma_req_in_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_req_in;
     nb_get_initiator<llc_rsp_in_t> llc_rsp_in;
     nb_get_initiator<llc_mem_rsp_t> llc_mem_rsp;
     nb_get_initiator<bool> llc_rst_tb;
 
     // Output ports
     nb_put_initiator<llc_rsp_out_t<CACHE_ID_WIDTH>> llc_rsp_out;
-    nb_put_initiator<llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out;
+    nb_put_initiator<llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out;
     nb_put_initiator<llc_fwd_out_t> llc_fwd_out;
     nb_put_initiator<llc_mem_req_t> llc_mem_req;
+    sc_out<bool> dma_fence_capable;
     nb_put_initiator<bool> llc_rst_tb_done;
 
 #ifdef STATS_ENABLE
@@ -122,7 +123,7 @@ class llc : public sc_module {
         clk("clk"), rst("rst"), llc_req_in("llc_req_in"), llc_dma_req_in("llc_dma_req_in"),
         llc_rsp_in("llc_rsp_in"), llc_mem_rsp("llc_mem_rsp"), llc_rst_tb("llc_rst_tb"),
         llc_rsp_out("llc_rsp_out"), llc_dma_rsp_out("llc_dma_rsp_out"), llc_fwd_out("llc_fwd_out"),
-        llc_mem_req("llc_mem_req"), llc_rst_tb_done("llc_rst_tb_done")
+        llc_mem_req("llc_mem_req"), dma_fence_capable("dma_fence_capable"), llc_rst_tb_done("llc_rst_tb_done")
 #ifdef STATS_ENABLE
         ,
         llc_stats("llc_stats")
@@ -189,7 +190,7 @@ class llc : public sc_module {
                              cache_id_t dest_id);
     inline void send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t line,
                                  llc_coh_dev_id_t req_id, cache_id_t dest_id,
-                                 invack_cnt_t invack_cnt, word_offset_t word_offset);
+                                 invack_cnt_t invack_cnt, dma_word_offset_t word_offset);
 
   private:
 #ifdef LLC_DEBUG
@@ -206,7 +207,7 @@ class llc : public sc_module {
     llc_req_in_t<CACHE_ID_WIDTH> req_in_stalled;
     llc_tag_t req_in_stalled_tag;
     llc_set_t req_in_stalled_set;
-    llc_req_in_t<LLC_COH_DEV_ID_WIDTH> dma_req_in;
+    llc_dma_req_in_t<LLC_COH_DEV_ID_WIDTH> dma_req_in;
     bool dma_read_pending;
     bool dma_write_pending;
     addr_t dma_addr;
@@ -216,6 +217,17 @@ class llc : public sc_module {
     bool dma_start;
     bool recall_pending;
     bool recall_valid;
+    // Recall tracking (line/source matched). The owner data (or clean-owner
+    // invack) and the per-sharer invacks are tracked separately.
+    line_addr_t recall_addr;
+    llc_way_t recall_way;
+    bool recall_evict;
+    bool recall_owner_pending;
+    bool recall_clean_ack;
+    bool recall_cpu;
+    void start_recall(line_addr_t victim, llc_way_t way, bool evict);
+    cache_id_t recall_owner;
+    sharers_t recall_inv_pending;
 };
 
 #endif /* __LLC_HPP__ */
