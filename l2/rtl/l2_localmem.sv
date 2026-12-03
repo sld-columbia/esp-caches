@@ -34,7 +34,7 @@ module l2_localmem (
     );
     
     //for following 2 use BRAM data width to aviod warnings, only copy relevant bits to output data 
-    logic [23:0] rd_data_tag_tmp[`L2_NUM_PORTS][`L2_TAG_BRAMS_PER_WAY]; 
+    logic [`L2_TAG_BRAM_WIDTH-1:0] rd_data_tag_tmp[`L2_NUM_PORTS][`L2_TAG_BRAMS_PER_WAY];
     logic [3:0] rd_data_evict_way_tmp[`L2_EVICT_WAY_BRAMS]; 
     state_t rd_data_state_tmp[`L2_NUM_PORTS][`L2_STATE_BRAMS_PER_WAY]; 
     hprot_t rd_data_hprot_tmp[`L2_NUM_PORTS][`L2_HPROT_BRAMS_PER_WAY]; 
@@ -69,8 +69,8 @@ module l2_localmem (
     logic wr_en_line_bank_uram[`L2_LINE_URAMS_PER_WAY];
 
     //extend to the appropriate BRAM width 
-    logic [23:0] wr_data_tag_extended;
-    assign wr_data_tag_extended = {{(24-`L2_TAG_BITS){1'b0}}, wr_data_tag};
+    logic [`L2_TAG_BRAM_WIDTH-1:0] wr_data_tag_extended;
+    assign wr_data_tag_extended = {{(`L2_TAG_BRAM_WIDTH - `L2_TAG_BITS){1'b0}}, wr_data_tag};
     logic [3:0] wr_data_evict_way_extended;
     assign wr_data_evict_way_extended = {{(4-`L2_WAY_BITS){1'b0}}, wr_data_evict_way};
 `ifdef L2_LINE_USE_URAM
@@ -255,7 +255,7 @@ module l2_localmem (
                 end 
             end
             //tag memory 
-            //need ~15-20 bits for tag - 2048x8 BRAM
+            // Store the tag in 8-bit slices across BRAMs.
             for (j = 0; j < `L2_TAG_BRAMS_PER_WAY; j++) begin 
                 for (k = 0; k < `L2_BRAMS_PER_TAG; k++) begin 
                     if (`BRAM_2048_ADDR_WIDTH > (`L2_SET_BITS - `L2_TAG_BRAM_INDEX_BITS) + 1) begin 
@@ -462,16 +462,16 @@ module l2_localmem (
         if (`L2_TAG_BRAMS_PER_WAY == 1) begin 
             always_comb begin
                 for (int i = 0; i < `L2_NUM_PORTS; i++) begin 
-                    rd_data_tag[i] = rd_data_tag_tmp[i][0]; 
+                    rd_data_tag[i] = rd_data_tag_tmp[i][0][`L2_TAG_BITS-1:0];
                 end
             end
         end else begin 
             always_comb begin
                 for (int i = 0; i < `L2_NUM_PORTS; i++) begin 
-                    rd_data_tag[i] = rd_data_tag_tmp[i][0];
+                    rd_data_tag[i] = rd_data_tag_tmp[i][0][`L2_TAG_BITS-1:0];
                     for (int j = 1; j < `L2_TAG_BRAMS_PER_WAY; j++) begin 
                         if (j == set_in[(`L2_SET_BITS-1):(`L2_SET_BITS - `L2_TAG_BRAM_INDEX_BITS)]) begin 
-                            rd_data_tag[i] = rd_data_tag_tmp[i][j];
+                            rd_data_tag[i] = rd_data_tag_tmp[i][j][`L2_TAG_BITS-1:0];
                         end
                     end 
                 end
