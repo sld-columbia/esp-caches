@@ -242,6 +242,11 @@
 `define RSP_DATA_DMA    3
 `define RSP_PUTACK	3
 
+// Scoped to the dedicated LLC DMA request and response channels.
+// Wire packets use the ESP NoC DMA_FENCE_REQ and DMA_FENCE_ACK opcodes.
+`define LLC_DMA_FENCE_REQ 0
+`define LLC_DMA_FENCE_ACK 1
+
 // DMA burst
 `define DMA_BURST_LENGTH_BITS 32
 

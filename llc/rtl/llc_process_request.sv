@@ -12,6 +12,7 @@
 module llc_process_request(    
     input logic clk,
     input logic rst, 
+    input logic dma_fence_reply,
     input logic process_en, 
     input logic rst_in,
     input logic is_flush_to_resume,
@@ -1313,5 +1314,10 @@ module llc_process_request(
             end 
             default : skip = 1'b0;  
         endcase
+        if (dma_fence_reply) begin
+            llc_dma_rsp_out_o.coh_msg = `LLC_DMA_FENCE_ACK;
+            llc_dma_rsp_out_o.req_id = llc_dma_req_in.req_id;
+            llc_dma_rsp_out_valid_int = 1'b1;
+        end
     end
 endmodule
