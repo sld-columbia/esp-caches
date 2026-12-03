@@ -6,6 +6,16 @@
 
 `include "cache_cfg.svh"
 
+// Rebuilt homogeneous FPGA MESI systems acknowledge recalls at retirement.
+// A legacy-generated configuration can select its original silent protocol.
+`ifndef CACHE_DMA_FENCE
+`ifdef FPGA_CACHE_MEM
+`define CACHE_DMA_FENCE 1
+`else
+`define CACHE_DMA_FENCE 0
+`endif
+`endif
+
 `ifdef ASIC
 `include "cache_def_mem_asic.sv"
 `endif

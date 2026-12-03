@@ -222,7 +222,7 @@ module llc_core(
 
     // At internal dequeue the preceding DMA has left UPDATE, including
     // any dirty-owner recall. A token never enters lookup or updates tags.
-    assign accept_dma_fence = llc_dma_req_in_ready_int && llc_dma_req_in_valid_int &&
+    assign accept_dma_fence = `CACHE_DMA_FENCE && llc_dma_req_in_ready_int && llc_dma_req_in_valid_int &&
                               llc_dma_req_in_next.coh_msg == `LLC_DMA_FENCE_REQ;
     assign dma_fence_reply = state == DMA_FENCE_REPLY;
 

@@ -203,7 +203,7 @@ module llc_input_decoder(
                     clr_rst_stall  =  1'b1; 
                     clr_flush_stall = 1'b1; 
                 end    
-            end else if (is_rsp_to_get) begin 
+            end else if (is_rsp_to_get && !`CACHE_DMA_FENCE) begin
                 if ((req_stall == 1'b1) 
                     && (line_br_next.tag  == req_in_stalled_tag) 
                     && (line_br_next.set == req_in_stalled_set)) begin 

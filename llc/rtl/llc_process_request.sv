@@ -153,6 +153,45 @@ module llc_process_request(
     end 
 
     logic [(`MAX_N_L2_BITS - 1):0] l2_cnt, invack_cnt;
+    // One home recall runs at a time. SD additionally owes the old owner's
+    // GETS data, independent of the owner's acknowledgment as a clean sharer.
+    sharers_t pending_sharers;
+    logic shared_recall, pending_owner;
+    wire recalling_sharers = state == REQ_RECALL_SSD || state == DMA_RECALL_SSD;
+    wire match_recall = recall_pending && !recall_valid && llc_rsp_in.addr == recall_evict_addr;
+    wire matches_line = tags_buf[way] == line_br.tag && states_buf[way] != `INVALID;
+    wire peer_ack = shared_recall && match_recall && llc_rsp_in.coh_msg == `RSP_INVACK &&
+                    pending_sharers[llc_rsp_in.req_id];
+    wire owner_data = llc_rsp_in.coh_msg == `RSP_DATA && matches_line &&
+                      llc_rsp_in.req_id == owners_buf[way];
+    wire shared_owner_data = shared_recall && match_recall && pending_owner && owner_data;
+    wire private_recall_reply = !shared_recall && match_recall && matches_line &&
+        llc_rsp_in.req_id == owners_buf[way] &&
+        ((states_buf[way] == `EXCLUSIVE && llc_rsp_in.coh_msg == `RSP_INVACK) ||
+         ((states_buf[way] == `EXCLUSIVE || states_buf[way] == `MODIFIED) && owner_data));
+    wire ordinary_owner_data = states_buf[way] == `SD && owner_data && !match_recall;
+    wire valid_response = peer_ack || shared_owner_data || private_recall_reply || ordinary_owner_data;
+    wire all_peers_retired = (pending_sharers & ~(sharers_t'(peer_ack) << llc_rsp_in.req_id)) == 0 &&
+                             (!pending_owner || shared_owner_data);
+
+    always_ff @(posedge clk or negedge rst) begin
+        if (!rst) begin
+            shared_recall <= 1'b0;
+            pending_sharers <= '0;
+            pending_owner <= 1'b0;
+        end else if (rst_state || clr_recall_pending) begin
+            shared_recall <= 1'b0;
+            pending_sharers <= '0;
+            pending_owner <= 1'b0;
+        end else if (`CACHE_DMA_FENCE && recalling_sharers && l2_cnt == 0) begin
+            shared_recall <= 1'b1;
+            pending_sharers <= sharers_buf[way];
+            pending_owner <= states_buf[way] == `SD;
+        end else if (state == PROCESS_RSP) begin
+            if (peer_ack) pending_sharers[llc_rsp_in.req_id] <= 1'b0;
+            if (shared_owner_data) pending_owner <= 1'b0;
+        end
+    end
     logic incr_invack_cnt, skip;
     always_ff @(posedge clk or negedge rst) begin 
         if (!rst) begin 
@@ -339,7 +378,11 @@ module llc_process_request(
                 end
                 REQ_RECALL_SSD : begin 
                     if (l2_cnt == `MAX_N_L2 - 1 && (llc_fwd_out_ready_int || skip)) begin 
-                        if (!recall_pending || recall_valid) begin 
+                        if (`CACHE_DMA_FENCE) begin
+                            // Return to the decoder to receive matched peer responses.
+                            next_state = IDLE;
+                            process_done = 1'b1;
+                        end else if (!recall_pending || recall_valid) begin
                             if (evict) begin 
                                 next_state = EVICT; 
                             end else begin 
@@ -520,7 +563,11 @@ module llc_process_request(
                 end
                 DMA_RECALL_SSD : begin 
                     if (l2_cnt == `MAX_N_L2 - 1 && (llc_fwd_out_ready_int || skip)) begin 
-                        if (states_buf[way] == `SHARED) begin 
+                        if (`CACHE_DMA_FENCE) begin
+                            // Return to the decoder to receive matched peer responses.
+                            next_state = IDLE;
+                            process_done = 1'b1;
+                        end else if (states_buf[way] == `SHARED) begin
                             next_state = DMA_EVICT;
                         end else if (!recall_pending || recall_valid) begin 
                             if (evict || recall_valid) begin 
@@ -765,34 +812,41 @@ module llc_process_request(
                 end
             end 
             PROCESS_RSP : begin 
-                if (recall_pending && (llc_rsp_in.addr == recall_evict_addr)) begin 
-                    if (llc_rsp_in.coh_msg == `RSP_DATA) begin 
+                if (!`CACHE_DMA_FENCE || valid_response) begin
+                    if (match_recall || (!`CACHE_DMA_FENCE && recall_pending && llc_rsp_in.addr == recall_evict_addr)) begin
+                        if (llc_rsp_in.coh_msg == `RSP_DATA) begin
+                            wr_en_lines_buf = 1'b1;
+                            lines_buf_wr_data = llc_rsp_in.line;
+                            wr_en_dirty_bits_buf = 1'b1;
+                            dirty_bits_buf_wr_data = 1'b1;
+                        end
+                        set_recall_valid = !`CACHE_DMA_FENCE || !shared_recall || all_peers_retired;
+                    end else begin
                         wr_en_lines_buf = 1'b1;
                         lines_buf_wr_data = llc_rsp_in.line;
-                        wr_en_dirty_bits_buf = 1'b1; 
+                        wr_en_dirty_bits_buf = 1'b1;
                         dirty_bits_buf_wr_data = 1'b1;
                     end
-                    set_recall_valid = 1'b1;
-                end else begin 
-                    wr_en_lines_buf = 1'b1;
-                    lines_buf_wr_data = llc_rsp_in.line;
-                    wr_en_dirty_bits_buf = 1'b1; 
-                    dirty_bits_buf_wr_data = 1'b1;
-                end 
-                
-                if (req_stall && (line_br.tag == req_in_stalled_tag) && (line_br.set == req_in_stalled_set)) begin 
-                    clr_req_stall_process = 1'b1;
-                end
-                
-                if (states_buf[way] == `SD && set_recall_valid) begin 
-                    wr_en_states_buf = 1'b1; 
-                    states_buf_wr_data = `VALID;
-                end else if (sharers_buf[way] != 0) begin 
-                    wr_en_states_buf = 1'b1;
-                    states_buf_wr_data = `SHARED;
-                end else begin 
-                    wr_en_states_buf = 1'b1; 
-                    states_buf_wr_data = `VALID;
+
+                    if (req_stall && (line_br.tag == req_in_stalled_tag) && (line_br.set == req_in_stalled_set)) begin
+                        clr_req_stall_process = 1'b1;
+                    end
+
+                    if (`CACHE_DMA_FENCE && shared_recall && match_recall) begin
+                        // Keep SD and its data provenance until owner and all
+                        // sharers are complete. A clean ACK cannot overwrite data.
+                        wr_en_states_buf = set_recall_valid;
+                        states_buf_wr_data = `VALID;
+                    end else if (states_buf[way] == `SD && set_recall_valid) begin
+                        wr_en_states_buf = 1'b1;
+                        states_buf_wr_data = `VALID;
+                    end else if (sharers_buf[way] != 0) begin
+                        wr_en_states_buf = 1'b1;
+                        states_buf_wr_data = `SHARED;
+                    end else begin
+                        wr_en_states_buf = 1'b1;
+                        states_buf_wr_data = `VALID;
+                    end
                 end
             end
             REQ_RECALL_EM : begin 
@@ -807,9 +861,11 @@ module llc_process_request(
             end
             REQ_RECALL_SSD : begin 
                 set_recall_evict_addr = 1'b1;
-                if (states_buf[way] == `SD) begin 
+                if (`CACHE_DMA_FENCE || states_buf[way] == `SD) begin
                     set_recall_pending = 1'b1; 
-                    set_req_pending = 1'b1; 
+                    set_req_pending = 1'b1;
+                    if (`CACHE_DMA_FENCE && states_buf[way] == `SHARED && sharers_buf[way] == 0)
+                        set_recall_valid = 1'b1;
                 end
                 if (sharers_buf[way] & (1 << l2_cnt)) begin 
                     llc_fwd_out_o.coh_msg = `FWD_INV_LLC; 
@@ -1090,10 +1146,10 @@ module llc_process_request(
                 valid_words = llc_dma_req_in.valid_words + 1; 
                 misaligned_next = ((dma_write_woffset != 0) || (valid_words != `DMA_WORDS_PER_LINE));
                 set_recall_evict_addr = 1'b1;
-                if (states_buf[way] == `SHARED) begin 
+                if (states_buf[way] == `SHARED && (!`CACHE_DMA_FENCE || sharers_buf[way] == 0)) begin
                     set_recall_valid = 1'b1;
                 end
-                if (states_buf[way] == `SD) begin 
+                if (`CACHE_DMA_FENCE || states_buf[way] == `SD) begin
                     set_recall_pending = 1'b1;
                 end
                 if (sharers_buf[way] & (1 << l2_cnt)) begin 
