@@ -23,7 +23,7 @@ class llc_tb : public sc_module {
     put_initiator<bool> llc_rst_tb_tb;
 
     // Output ports
-    get_initiator<llc_rsp_out_t<CACHE_ID_WIDTH>> llc_rsp_out_tb;
+    nb_get_initiator<llc_rsp_out_t<CACHE_ID_WIDTH>> llc_rsp_out_tb;
     nb_get_initiator<llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out_tb;
     get_initiator<llc_fwd_out_t> llc_fwd_out_tb;
     nb_get_initiator<llc_mem_req_t> llc_mem_req_tb;

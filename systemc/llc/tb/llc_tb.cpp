@@ -1101,6 +1101,46 @@ void llc_tb::llc_test()
         if (llc_dma_rsp_out_tb.nb_can_get()) CACHE_REPORT_ERROR("SD returned before owner's clean ACK", addr.line);
         put_rsp_in(RSP_INVACK, addr.line, 0, 0);
         get_dma_rsp_out(RSP_DATA_DMA, addr.line, 0xcab1, rd_info, fence_id, 0, 0);
+        // Occupy the real forward output while an evicting owner sends PUT.
+        // The home must keep its eviction ACK on the ordered forward path.
+        line_t retained = 0xcab1;
+        for (unsigned which = 0; which < 4; ++which) {
+            const bool dirty = which & 1;
+            const bool getm  = which & 2;
+            op(dirty ? REQ_GETM : REQ_GETS, VALID, 0, addr, null, 0, retained, 0, 0, 0, 0, DATA);
+            if (dirty) retained.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32) = 0x92c40000u + which;
+            put_req_in(getm ? REQ_GETM : REQ_GETS, addr.line, 0, 1, DATA, 0, 0);
+            wait(40);
+            put_req_in(dirty ? REQ_PUTM : REQ_PUTS, addr.line, dirty ? retained : line_t(0), 0,
+                       DATA, 0, 0);
+            wait(80);
+            if (llc_rsp_out_tb.nb_can_get())
+                CACHE_REPORT_ERROR("eviction ACK overtook held forward", addr.line);
+            get_fwd_out(getm ? FWD_GETM : FWD_GETS, addr.line, 1, 0);
+            wait();
+            get_fwd_out(FWD_PUTACK, addr.line, 0, 0);
+            wait();
+            put_dma_req_in(REQ_DMA_WRITE_BURST, addr.line, 0x50ac0000u + which, fence_id, 1, 0, 0);
+            if (getm) {
+                get_fwd_out(FWD_GETM_LLC, addr.line, 1, 1);
+                put_rsp_in(RSP_DATA, addr.line, retained, 1);
+            }
+            else {
+                get_fwd_out(FWD_INV_LLC, addr.line, 1, 1);
+                put_rsp_in(RSP_INVACK, addr.line, 0, 1);
+                wait();
+                put_rsp_in(RSP_DATA, addr.line, retained, 0);
+            }
+            put_dma_req_in(LLC_DMA_FENCE_REQ, addr.line, 0, fence_id, 0, 0, 0);
+            get_dma_rsp_out(LLC_DMA_FENCE_ACK, addr.line, 0, fence_info, fence_id, 0, 0);
+            wait();
+            retained.range(31, 0) = 0x50ac0000u + which;
+            put_dma_req_in(REQ_DMA_READ_BURST, addr.line, rd_len, fence_id, 0, 0, 0);
+            get_dma_rsp_out(RSP_DATA_DMA, addr.line, retained, rd_info, fence_id, 0, 0);
+            wait();
+        }
+        CACHE_REPORT_INFO(
+            "T11: ordered clean/dirty ownership forwards, partial DMA and terminal ACK.");
     }
 
     CACHE_REPORT_INFO("=== T11 completed ===");
@@ -1270,13 +1310,13 @@ void llc_tb::op(mix_msg_t coh_msg, llc_state_t state, bool evict, addr_breakdown
             break;
 
         case REQ_PUTS:
-            out_plane = RSP_PLANE;
-            out_msg   = RSP_PUTACK;
+            out_plane = FWD_PLANE;
+            out_msg   = FWD_PUTACK;
             break;
 
         case REQ_PUTM:
-            out_plane = RSP_PLANE;
-            out_msg   = RSP_PUTACK;
+            out_plane = FWD_PLANE;
+            out_msg   = FWD_PUTACK;
             break;
 
         default: CACHE_REPORT_INFO("ERROR: This request type is undefined.");
@@ -1421,7 +1461,8 @@ void llc_tb::get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt
 {
     llc_rsp_out_t<CACHE_ID_WIDTH> rsp_out;
 
-    llc_rsp_out_tb.get(rsp_out);
+    while (!llc_rsp_out_tb.nb_can_get()) wait();
+    llc_rsp_out_tb.nb_get(rsp_out);
 
     if (rsp_out.coh_msg != coh_msg || rsp_out.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
         rsp_out.line != line || rsp_out.invack_cnt != invack_cnt || rsp_out.req_id != req_id ||

@@ -87,7 +87,7 @@ void l2::ctrl()
                 }
                 else if (reqs_cnt == N_REQS) {
                     // All sets visited AND every PUTS/PUTM issued by the flush
-                    // has been acknowledged (RSP_PUTACK): only then is the
+                    // has been acknowledged (FWD_PUTACK): only then is the
                     // flush reported as done.
                     flush_set     = 0;
                     flush_way     = 0;
@@ -111,6 +111,17 @@ void l2::ctrl()
 
                 do_cpu_req = true;
             }
+        }
+
+        // A capable home always sends PUTACK on the forward plane. An
+        // independently routed response could overtake an owner's GETS/GETM.
+        const bool ordered_putack = do_fwd && fwd_in.coh_msg == FWD_PUTACK;
+        if (ordered_putack) {
+            do_fwd = false;
+            do_rsp = true;
+            fwd_stall_ended = false;
+            rsp_in.addr = fwd_in.addr;
+            rsp_in.coh_msg = RSP_PUTACK;
         }
 
         if (do_flush) {}
@@ -284,6 +295,10 @@ void l2::ctrl()
                 case RSP_PUTACK: {
                     RSP_PUTACK_ALL;
 
+                    const reqs_buf_t &entry = reqs[reqs_hit_i];
+                    if (!ordered_putack || entry.tag != line_br.tag || entry.set != line_br.set ||
+                        (entry.state != MIA && entry.state != SIA && entry.state != IIA))
+                        break;
                     if (evict_stall) {
 
                         unstable_state_t state_tmp;
@@ -471,6 +486,7 @@ void l2::ctrl()
 
                     case FWD_GETS: {
                         // FWD_NOHIT_GETS;
+                        if (!hit) break; // Never return data from a different tag.
 
                         for (int i = 0; i < 2; i++) {
                             send_rsp_out(RSP_DATA, fwd_in.req_id, is_to_req[i], fwd_in.addr,
@@ -485,6 +501,7 @@ void l2::ctrl()
 
                     case FWD_GETM: {
                         FWD_NOHIT_GETM;
+                        if (!hit) break;
 
                         if (hit) send_inval(fwd_in.addr, hprot_buf[way_hit]);
 

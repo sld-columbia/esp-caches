@@ -268,7 +268,7 @@ void l2_tb::l2_test()
         get_req_out(REQ_PUTS, addr.line, 0);
         wait();
 
-        put_rsp_in(RSP_PUTACK, addr.line, 0, 0);
+        put_fwd_in(FWD_PUTACK, addr.line, 0);
         wait();
 
         addr.tag_incr(1);
@@ -442,7 +442,7 @@ void l2_tb::l2_test()
 
     for (int i = 0; i < 4; ++i) {
         const addr_t tmp_addr = take_flush_put();
-        put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
+        put_fwd_in(FWD_PUTACK, tmp_addr, 0);
         wait();
     }
 
@@ -503,7 +503,7 @@ void l2_tb::l2_test()
 
     put_cpu_req(cpu_req2, READ, WORD, addr2.word, 0, DATA);
 
-    put_rsp_in(RSP_PUTACK, addr_evict1.line, 0, 0);
+    put_fwd_in(FWD_PUTACK, addr_evict1.line, 0);
     get_req_out(REQ_GETS, addr1.line, cpu_req1.hprot);
 
     wait();
@@ -525,7 +525,7 @@ void l2_tb::l2_test()
 
     for (int i = 0; i < L2_WAYS + 1; ++i) {
         const addr_t tmp_addr = take_flush_put();
-        put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
+        put_fwd_in(FWD_PUTACK, tmp_addr, 0);
         wait();
     }
 
@@ -598,7 +598,7 @@ void l2_tb::l2_test()
 
     for (int i = 0; i < n_reqs + 1; ++i) {
         const addr_t tmp_addr = take_flush_put();
-        put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
+        put_fwd_in(FWD_PUTACK, tmp_addr, 0);
         wait();
     }
 
@@ -1290,9 +1290,61 @@ void l2_tb::l2_test()
         if (flush_done.read()) CACHE_REPORT_ERROR("flush completed before PUTACK", addr.line);
         wait();
     }
+    // A reply on the old unordered NoC plane and a different line's stale
+    // forward cannot free the eviction slot or complete the active flush.
     put_rsp_in(RSP_PUTACK, addr.line, 0, 0);
-    for (unsigned i = 0; i < flush_window && !flush_done.read(); ++i) wait();
-    if (!flush_done.read()) CACHE_REPORT_ERROR("flush did not complete after final PUTACK", addr.line);
+    wait(20);
+    put_fwd_in(FWD_PUTACK, addr.line ^ (1u << 27), 0);
+    for (unsigned i = 0; i < 200; ++i) {
+        if (flush_done.read()) CACHE_REPORT_ERROR("unmatched PUTACK released eviction", addr.line);
+        wait();
+    }
+    put_fwd_in(FWD_PUTACK, addr.line, 0);
+    for (unsigned i = 0; i < flush_window && !flush_done.read(); ++i)
+        wait();
+    if (!flush_done.read())
+        CACHE_REPORT_ERROR("flush did not complete after final PUTACK", addr.line);
+    // An unsolicited owner forward for a missing tag cannot return some
+    // other tag's data. Legal ownership transfers always have a retained copy.
+    put_fwd_in(FWD_GETS, addr.line, 2);
+    wait(50);
+    put_fwd_in(FWD_GETM, addr.line, 2);
+    wait(50);
+    if (l2_rsp_out_tb.nb_can_get())
+        CACHE_REPORT_ERROR("false ownership DATA for absent tag", addr.line);
+
+    // Exercise clean and modified owners for both kinds of peer transfer.
+    // The old response-plane ACK is deliberately injected before the
+    // forward, while the correct home ACK follows it on the same channel.
+    for (unsigned which = 0; which < 4; ++which) {
+        const bool dirty = which & 1;
+        const bool getm  = which & 2;
+        line_t held_line = line_of_addr(addr.line);
+        op(READ, MISS, 0, RSP_EDATA, 0, 0, WORD, addr, 0, held_line, FWD_NONE, 0, 0, 0, 0, DATA);
+        if (dirty) {
+            const word_t change                   = 0x1949a100u + which;
+            held_line.range(BITS_PER_WORD - 1, 0) = change;
+            op(WRITE, HIT, 0, 0, 0, 0, WORD, addr, change, held_line, FWD_NONE, 0, 0, 0, 0, DATA);
+            op(READ, HIT, 0, 0, 0, 0, WORD, addr, 0, held_line, FWD_NONE, 0, 0, 0, 0, DATA);
+        }
+        l2_flush_tb.put(flush_all);
+        get_inval(addr.line);
+        get_req_out(dirty ? REQ_PUTM : REQ_PUTS, addr.line, 0);
+        put_rsp_in(RSP_PUTACK, addr.line, 0, 0);
+        wait(50);
+        put_fwd_in(getm ? FWD_GETM : FWD_GETS, addr.line, 1);
+        get_rsp_out(RSP_DATA, 1, 1, addr.line, held_line);
+        if (!getm) {
+            wait();
+            get_rsp_out(RSP_DATA, 1, 0, addr.line, held_line);
+        }
+        put_fwd_in(FWD_PUTACK, addr.line, 0);
+        for (unsigned i = 0; i < flush_window && !flush_done.read(); ++i)
+            wait();
+        if (!flush_done.read())
+            CACHE_REPORT_ERROR("ordered eviction ACK did not release flush", addr.line);
+        wait(3);
+    }
 #ifdef LLSC
     // Real LR on an exclusive line reaches the XMW transient. A home asking
     // for ownership must wait for physical invalidation before its DATA.
@@ -1573,7 +1625,7 @@ void l2_tb::op(cpu_msg_t cpu_msg, int beh, int rsp_beh, coh_msg_t rsp_msg, invac
             }
         }
 
-        put_rsp_in(RSP_PUTACK, req_addr_tmp.line, 0, 0);
+        put_fwd_in(FWD_PUTACK, req_addr_tmp.line, 0);
 
         wait();
     }
@@ -1687,7 +1739,7 @@ void l2_tb::op_flush(coh_msg_t coh_msg, addr_t addr)
     get_inval(addr);
     get_req_out(coh_msg, addr, 0);
 
-    put_rsp_in(RSP_PUTACK, addr, 0, 0);
+    put_fwd_in(FWD_PUTACK, addr, 0);
 
     wait();
 }
@@ -1699,7 +1751,7 @@ void l2_tb::flush(int n_lines, bool is_flush_all)
 
     for (int i = 0; i < n_lines; ++i) {
         const addr_t tmp_addr = take_flush_put();
-        put_rsp_in(RSP_PUTACK, tmp_addr, 0, 0);
+        put_fwd_in(FWD_PUTACK, tmp_addr, 0);
         wait();
     }
 
