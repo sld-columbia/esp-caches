@@ -116,7 +116,9 @@ module l2_input_decoder (
                         incr_flush_set = 1'b1; 
                         clr_flush_way = 1'b1;
                     end
-                end else begin 
+                end else if (reqs_cnt == `N_REQS) begin
+                    // A scan can finish while the last PUTM is still on the NoC.
+                    // Release the buffer only after every PUT acknowledgment.
                     clr_flush_set = 1'b1; 
                     clr_flush_way = 1'b1; 
                     clr_ongoing_flush = 1'b1;

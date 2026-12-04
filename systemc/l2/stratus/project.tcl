@@ -111,7 +111,11 @@ foreach ps [array names params_set] {
 #
 # Compile Flags
 #
-set_attr hls_cc_options "$INCLUDES $CACHE_INCLUDES"
+set l2_hls_options "$INCLUDES $CACHE_INCLUDES"
+if {$TECH_IS_XILINX} {
+    append l2_hls_options " -DESP_FPGA_CACHE_SCHEDULE"
+}
+set_attr hls_cc_options $l2_hls_options
 
 #
 # Simulation Options

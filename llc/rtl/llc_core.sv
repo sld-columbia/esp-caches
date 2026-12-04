@@ -68,6 +68,10 @@ module llc_core(
     localparam PROCESS = 3'b100; 
     localparam UPDATE = 3'b101; 
 
+    localparam DMA_FENCE_REPLY = 3'b110;
+    logic dma_fence_reply;
+    logic accept_dma_fence;
+
     logic[2:0] state, next_state; 
     always_ff @(posedge clk or negedge rst) begin 
         if (!rst) begin 
@@ -88,9 +92,13 @@ module llc_core(
         next_state = state; 
         case(state) 
             DECODE : 
-                if (!idle_next) begin 
+                if (accept_dma_fence) begin
+                    next_state = DMA_FENCE_REPLY;
+                end else if (!idle_next) begin
                     next_state = READ_SET;
                 end 
+            DMA_FENCE_REPLY :
+                if (llc_dma_rsp_out_ready_int) next_state = DECODE;
             READ_SET : 
                 next_state = READ_MEM; 
             READ_MEM : 
@@ -211,6 +219,12 @@ module llc_core(
 `ifdef STATS_ENABLE
     logic llc_stats_ready_int, llc_stats_valid_int, llc_stats_o;
 `endif
+
+    // At internal dequeue the preceding DMA has left UPDATE, including
+    // any dirty-owner recall. A token never enters lookup or updates tags.
+    assign accept_dma_fence = `CACHE_DMA_FENCE && llc_dma_req_in_ready_int && llc_dma_req_in_valid_int &&
+                              llc_dma_req_in_next.coh_msg == `LLC_DMA_FENCE_REQ;
+    assign dma_fence_reply = state == DMA_FENCE_REPLY;
 
     //instances
     llc_regs regs_u(.*); 

@@ -306,31 +306,41 @@ module l2_interfaces(
     assign l2_rd_rsp.line = (!l2_rd_rsp_valid_tmp) ? l2_rd_rsp_o.line : l2_rd_rsp_tmp.line;
 
     //L2 INVAL
-    logic l2_inval_valid_tmp;
-    l2_inval_t l2_inval_tmp();
+    if (`CACHE_DMA_FENCE) begin : retire_invalidation
+        // The CPU wrapper accepts this transfer when the L1 invalidation is
+        // complete. Skid-buffer admission must not retire a coherence recall.
+        assign l2_inval_valid = l2_inval_valid_int;
+        assign l2_inval_ready_int = l2_inval_ready;
+        assign l2_inval.addr = l2_inval_o.addr;
+        assign l2_inval.hprot = l2_inval_o.hprot;
+    end else begin : posted_invalidation
+        logic l2_inval_valid_tmp;
+        l2_inval_t l2_inval_tmp();
 
-    interface_controller l2_inval_intf(
-        .clk(clk),
-        .rst(rst),
-        .ready_in(l2_inval_ready),
-        .valid_in(l2_inval_valid_int),
-        .ready_out(l2_inval_ready_int),
-        .valid_out(l2_inval_valid),
-        .valid_tmp(l2_inval_valid_tmp)
-    );
+        interface_controller l2_inval_intf(
+            .clk(clk),
+            .rst(rst),
+            .ready_in(l2_inval_ready),
+            .valid_in(l2_inval_valid_int),
+            .ready_out(l2_inval_ready_int),
+            .valid_out(l2_inval_valid),
+            .valid_tmp(l2_inval_valid_tmp)
+        );
 
-    always_ff @(posedge clk or negedge rst) begin
-        if (!rst) begin
-            l2_inval_tmp.addr <= 0;
-            l2_inval_tmp.hprot <= 1'b0;
-        end else if (l2_inval_valid_int && l2_inval_ready_int && !l2_inval_ready) begin
-            l2_inval_tmp.addr <= l2_inval_o.addr;
-            l2_inval_tmp.hprot <= l2_inval_o.hprot;
+        always_ff @(posedge clk or negedge rst) begin
+            if (!rst) begin
+                l2_inval_tmp.addr <= 0;
+                l2_inval_tmp.hprot <= 1'b0;
+            end else if (l2_inval_valid_int && l2_inval_ready_int && !l2_inval_ready) begin
+                l2_inval_tmp.addr <= l2_inval_o.addr;
+                l2_inval_tmp.hprot <= l2_inval_o.hprot;
+            end
         end
-    end
 
-    assign l2_inval.addr = (!l2_inval_valid_tmp) ? l2_inval_o.addr : l2_inval_tmp.addr;
-    assign l2_inval.hprot = (!l2_inval_valid_tmp) ? l2_inval_o.hprot : l2_inval_tmp.hprot;
+        assign l2_inval.addr = (!l2_inval_valid_tmp) ? l2_inval_o.addr : l2_inval_tmp.addr;
+        assign l2_inval.hprot = (!l2_inval_valid_tmp) ? l2_inval_o.hprot : l2_inval_tmp.hprot;
+
+    end
 
     //L2 BRESP
     logic l2_bresp_valid_tmp;

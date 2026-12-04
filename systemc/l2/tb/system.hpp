@@ -18,6 +18,7 @@ class system_t : public sc_module {
     sc_in<bool> rst;
 
     // Signals
+    sc_signal<bool> dma_fence_capable;
     sc_signal<bool> flush_done;
 
     // Channels
@@ -53,6 +54,7 @@ class system_t : public sc_module {
         // Binding L2 cache
         dut->clk(clk);
         dut->rst(rst);
+        dut->dma_fence_capable(dma_fence_capable);
         dut->flush_done(flush_done);
         dut->l2_cpu_req(l2_cpu_req_chnl);
         dut->l2_fwd_in(l2_fwd_in_chnl);
@@ -76,7 +78,13 @@ class system_t : public sc_module {
         tb->l2_rsp_in_tb(l2_rsp_in_chnl);
         tb->l2_flush_tb(l2_flush_chnl);
         tb->l2_rd_rsp_tb(l2_rd_rsp_chnl);
+#ifdef ESP_L2_TB_PIN_RETIREMENT
+        tb->inval_ready(l2_inval_chnl.ready);
+        tb->inval_valid(l2_inval_chnl.valid);
+        tb->inval_data(l2_inval_chnl.data);
+#else
         tb->l2_inval_tb(l2_inval_chnl);
+#endif
         tb->l2_bresp_tb(l2_bresp_chnl);
         tb->l2_req_out_tb(l2_req_out_chnl);
         tb->l2_rsp_out_tb(l2_rsp_out_chnl);

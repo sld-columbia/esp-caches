@@ -30,6 +30,7 @@ class system_t : public sc_module {
     put_get_channel<llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH>> llc_dma_rsp_out_chnl;
     put_get_channel<llc_fwd_out_t> llc_fwd_out_chnl;
     put_get_channel<llc_mem_req_t> llc_mem_req_chnl;
+    sc_signal<bool> dma_fence_capable;
     put_get_channel<bool> llc_rst_tb_done_chnl;
 
 #ifdef STATS_ENABLE
@@ -61,6 +62,7 @@ class system_t : public sc_module {
         dut->llc_dma_rsp_out(llc_dma_rsp_out_chnl);
         dut->llc_fwd_out(llc_fwd_out_chnl);
         dut->llc_mem_req(llc_mem_req_chnl);
+        dut->dma_fence_capable(dma_fence_capable);
         dut->llc_rst_tb_done(llc_rst_tb_done_chnl);
 #ifdef STATS_ENABLE
         dut->llc_stats(llc_stats_chnl);

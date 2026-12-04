@@ -136,7 +136,7 @@ class l2_rd_rsp_t {
 };
 
 // invalidate address
-typedef line_addr_t l2_inval_addr_t;
+typedef addr_t l2_inval_addr_t;
 class l2_inval_t {
   public:
     l2_inval_addr_t addr;

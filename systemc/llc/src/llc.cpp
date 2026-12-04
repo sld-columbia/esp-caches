@@ -5,6 +5,7 @@
 
 inline void llc::reset_io()
 {
+    dma_fence_capable.write(true);
 
     // Reset put-get channels
     llc_req_in.reset_get();
@@ -192,6 +193,14 @@ inline void llc::reset_state()
     dma_start             = false;
     recall_pending        = false;
     recall_valid          = false;
+    recall_addr           = 0;
+    recall_way            = 0;
+    recall_evict          = false;
+    recall_owner_pending  = false;
+    recall_clean_ack      = false;
+    recall_cpu            = false;
+    recall_owner          = 0;
+    recall_inv_pending    = 0;
 
     for (int i = 0; i < LLC_WAYS; i++) {
         HLS_UNROLL_LOOP(ON, "reset-bufs");
@@ -571,10 +580,10 @@ inline void llc::send_fwd_out(mix_msg_t coh_msg, line_addr_t addr, cache_id_t re
 
 inline void llc::send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t line,
                                   llc_coh_dev_id_t req_id, cache_id_t dest_id,
-                                  invack_cnt_t invack_cnt, word_offset_t word_offset)
+                                  invack_cnt_t invack_cnt, dma_word_offset_t word_offset)
 {
     SEND_DMA_RSP_OUT;
-    llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH> rsp_out;
+    llc_dma_rsp_out_t<LLC_COH_DEV_ID_WIDTH> rsp_out;
     rsp_out.coh_msg     = coh_msg;
     rsp_out.addr        = addr;
     rsp_out.line        = line;
@@ -590,6 +599,33 @@ inline void llc::send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t li
 /*
  * Processes
  */
+
+void llc::start_recall(line_addr_t victim, llc_way_t way, bool evict)
+{
+    recall_pending = true;
+    recall_addr = victim;
+    recall_way = way;
+    recall_evict = evict;
+    recall_owner = owners_buf[way];
+    const llc_state_t state = states_buf[way];
+    const bool private_owner = state == EXCLUSIVE || state == MODIFIED;
+    recall_clean_ack = state == EXCLUSIVE;
+    recall_owner_pending = private_owner || state == SD;
+    recall_inv_pending = private_owner ? sharers_t(0) : sharers_buf[way];
+    recall_valid = !recall_owner_pending && recall_inv_pending == 0;
+
+    if (private_owner) {
+        HLS_DEFINE_PROTOCOL("send-recall-owner");
+        send_fwd_out(FWD_GETM_LLC, victim, recall_owner, recall_owner);
+    }
+    else {
+        for (int peer = 0; peer < MAX_N_L2; ++peer) {
+            HLS_DEFINE_PROTOCOL("send-recall-sharer");
+            if (recall_inv_pending[peer]) send_fwd_out(FWD_INV_LLC, victim, peer, peer);
+            wait();
+        }
+    }
+}
 
 void llc::ctrl()
 {
@@ -621,6 +657,7 @@ void llc::ctrl()
         bool is_dma_read_to_resume  = false;
         bool is_dma_write_to_resume = false;
         bool is_dma_req_to_get      = false;
+        bool is_dma_fence           = false;
 
         bool rst_in = false;
         llc_rsp_in_t rsp_in;
@@ -663,7 +700,11 @@ void llc::ctrl()
                     if (can_get_rsp_in) { is_rsp_to_get = true; }
                 }
                 else {
-                    if (dma_read_pending) is_dma_read_to_resume = true;
+                    if (recall_cpu) {
+                        req_in = req_in_stalled;
+                        is_req_to_get = true;
+                    }
+                    else if (dma_read_pending) is_dma_read_to_resume = true;
                     else if (dma_write_pending)
                         is_dma_write_to_resume = true;
                 }
@@ -746,12 +787,20 @@ void llc::ctrl()
         asserts_tmp  = 0;
 #endif
 
+        // Ordered DMA terminal fence. It is only ever dequeued as a *new* DMA
+        // request, i.e. when no DMA burst, recall, flush or stalled request
+        // is outstanding: every earlier DMA line has been committed and every
+        // recall it triggered has been fully acknowledged.
+        if (is_dma_req_to_get && dma_req_in.coh_msg == LLC_DMA_FENCE_REQ) {
+            is_dma_req_to_get = false;
+            is_dma_fence      = true;
+        }
+
         // -----------------------------
         // Lookup cache
         // -----------------------------
         look = is_flush_to_resume || is_rsp_to_get || is_req_to_get || is_dma_req_to_get ||
-            (is_dma_read_to_resume && !recall_pending) ||
-            (is_dma_write_to_resume && !recall_pending);
+            is_dma_read_to_resume || is_dma_write_to_resume;
 
         // Pick right set
         if (is_flush_to_resume || is_rst_to_resume) {
@@ -768,10 +817,7 @@ void llc::ctrl()
             line_br.llc_line_breakdown(rsp_in.addr);
             set = line_br.set;
 
-            if ((req_stall == true) && (line_br.tag == req_in_stalled_tag) &&
-                (line_br.set == req_in_stalled_set)) {
-                req_stall = false;
-            }
+
         }
         else if (is_req_to_get) {
             line_br.llc_line_breakdown(req_in.addr);
@@ -810,12 +856,27 @@ void llc::ctrl()
         // Select select way and determine potential eviction
         lookup(line_br.tag, way, evict);
 
+        // A completed recall resumes on exactly the way that was recalled
+        if (recall_pending && recall_valid && (is_req_to_get || is_dma_read_to_resume || is_dma_write_to_resume)) {
+            way   = recall_way;
+            evict = recall_evict;
+        }
+
         // Compute llc_address based on selected way
         llc_addr = base + way;
         // Compute memory address to use in case of eviction
         addr_evict = (tags_buf[way] << LLC_SET_BITS) + set;
 
         // -----------------------------
+        // Defer a CPU miss until every private copy of the directory victim retires.
+        // The saved CPU request is independent of a preempted DMA burst.
+        if (is_req_to_get && evict && !recall_pending && states_buf[way] != VALID) {
+            start_recall(addr_evict, way, true);
+            recall_cpu = true;
+            req_in_stalled = req_in;
+            is_req_to_get = false;
+        }
+
         // Process current request
         // -----------------------------
 
@@ -860,34 +921,49 @@ void llc::ctrl()
         // Process response
         else if (is_rsp_to_get) {
 
-            // Check if response resolve the pending recall
-            if (recall_pending && (rsp_in.addr == addr_evict)) {
-                if (rsp_in.coh_msg == RSP_DATA) {
-                    lines_buf[way]      = rsp_in.line;
+            const bool hit = tags_buf[way] == line_br.tag && states_buf[way] != INVALID;
+            const bool pending = recall_pending && !recall_valid && rsp_in.addr == recall_addr &&
+                                 hit && way == recall_way;
+            const bool ack = rsp_in.coh_msg == RSP_INVACK;
+            const bool data = rsp_in.coh_msg == RSP_DATA;
+            const sharers_t bit = sharers_t(1) << rsp_in.req_id;
+            const bool clean_peer = pending && ack && (recall_inv_pending & bit) != 0;
+            const bool owner = pending && recall_owner_pending && rsp_in.req_id == recall_owner &&
+                               (data || (ack && recall_clean_ack));
+            const bool downgrade = !pending && hit && states_buf[way] == SD && data &&
+                                   rsp_in.req_id == owners_buf[way];
+            if (clean_peer || owner || downgrade) {
+                if (data) {
+                    lines_buf[way] = rsp_in.line;
                     dirty_bits_buf[way] = 1;
                 }
-                recall_valid = true;
+                if (clean_peer) recall_inv_pending &= ~bit;
+                if (owner) recall_owner_pending = false;
+                if (pending) {
+                    recall_valid = !recall_owner_pending && recall_inv_pending == 0;
+                    if (recall_valid) states_buf[way] = VALID;
+                }
+                else {
+                    states_buf[way] = sharers_buf[way] != 0 ? SHARED : VALID;
+                }
+                if (req_stall && line_br.tag == req_in_stalled_tag && line_br.set == req_in_stalled_set)
+                    req_stall = false;
             }
             else {
-                lines_buf[way]      = rsp_in.line;
-                dirty_bits_buf[way] = 1;
+                is_rsp_to_get = false; // An invalid response must not write any way.
             }
-
-            // Check if response solves a currently stalled request
-            if ((req_stall == true) && (line_br.tag == req_in_stalled_tag) &&
-                (line_br.set == req_in_stalled_set)) {
-                req_stall = false;
-            }
-
-            // Update buffers with data from response
-            // (state/sharers/owners to be fixed when recall completes)
-            if (sharers_buf[way] != 0) states_buf[way] = SHARED;
-            else
-                states_buf[way] = VALID;
         }
 
         // Process new request
         else if (is_req_to_get) {
+            if (recall_cpu && recall_valid) {
+                recall_pending = false;
+                recall_valid = false;
+                recall_cpu = false;
+                sharers_buf[way] = 0;
+                owners_buf[way] = 0;
+                states_buf[way] = VALID;
+            }
 
 #ifdef LLC_DEBUG
             dbg_evict_addr.write(addr_evict);
@@ -1107,8 +1183,8 @@ void llc::ctrl()
 
                     {
                         HLS_DEFINE_PROTOCOL("send_fwd_out-4");
-                        send_rsp_out(RSP_PUTACK, req_in.addr, 0, req_in.req_id, req_in.req_id, 0,
-                                     0);
+                        // Order eviction retirement behind earlier home forwards to this L2.
+                        send_fwd_out(FWD_PUTACK, req_in.addr, req_in.req_id, req_in.req_id);
                     }
 
                     switch (states_buf[way]) {
@@ -1150,8 +1226,8 @@ void llc::ctrl()
 
                     {
                         HLS_DEFINE_PROTOCOL("send_fwd_out-5");
-                        send_rsp_out(RSP_PUTACK, req_in.addr, 0, req_in.req_id, req_in.req_id, 0,
-                                     0);
+                        // Order eviction retirement behind earlier home forwards to this L2.
+                        send_fwd_out(FWD_PUTACK, req_in.addr, req_in.req_id, req_in.req_id);
                     }
 
                     switch (states_buf[way]) {
@@ -1231,36 +1307,8 @@ void llc::ctrl()
                 }
 #endif
 
-                // Recall (may or may not evict depending on miss/hit)
-                if (states_buf[way] == EXCLUSIVE || states_buf[way] == MODIFIED) {
-                    RECALL_EM;
-                    HLS_DEFINE_PROTOCOL("send_fwd_out-6");
-                    send_fwd_out(FWD_GETM_LLC, addr_evict, owners_buf[way], owners_buf[way]);
-                    recall_pending = true;
-                }
-
-                else if (states_buf[way] == SD) {
-                    for (int i = 0; i < MAX_N_L2; i++) {
-                        HLS_DEFINE_PROTOCOL("send_fwd_out-8");
-                        if (sharers_buf[way] & (1 << i))
-                            send_fwd_out(FWD_INV_LLC, addr_evict, i, i);
-                        wait();
-                    }
-
-                    recall_pending = true;
-                }
-
-                else if (states_buf[way] == SHARED) {
-                    RECALL_S;
-
-                    for (int i = 0; i < MAX_N_L2; i++) {
-                        HLS_DEFINE_PROTOCOL("send_fwd_out-7");
-                        if (sharers_buf[way] & (1 << i))
-                            send_fwd_out(FWD_INV_LLC, addr_evict, i, i);
-                        wait();
-                    }
-                    recall_valid = true;
-                }
+                if (states_buf[way] != INVALID && states_buf[way] != VALID)
+                    start_recall(addr_evict, way, evict);
             }
 
             if (!recall_pending || recall_valid) {
@@ -1301,24 +1349,19 @@ void llc::ctrl()
                     LLC_DMA_READ_BURST;
 
                     dma_length_t valid_words;
-                    word_offset_t dma_read_woffset;
+                    dma_word_offset_t dma_read_woffset;
                     invack_cnt_t dma_info;
 
                     if (dma_start) dma_read_woffset = dma_req_in.word_offset;
                     else
                         dma_read_woffset = 0;
 
-                    dma_length += WORDS_PER_LINE - dma_read_woffset;
-
-                    if (dma_length >= dma_read_length) dma_done = true;
-
-                    if (dma_start & dma_done) valid_words = dma_read_length;
-                    else if (dma_start)
-                        valid_words = dma_length;
-                    else if (dma_length > dma_read_length)
-                        valid_words = WORDS_PER_LINE - (dma_length - dma_read_length);
-                    else
-                        valid_words = WORDS_PER_LINE;
+                    // DMA metadata counts 32-bit lanes even for an RV64 CPU.
+                    const dma_length_t room = DMA_WORDS_PER_LINE - dma_read_woffset;
+                    const dma_length_t remaining = dma_read_length - dma_length;
+                    valid_words = remaining < room ? remaining : room;
+                    dma_length += valid_words;
+                    dma_done = dma_length == dma_read_length;
 
                     if (states_buf[way] == INVALID) {
 
@@ -1329,7 +1372,7 @@ void llc::ctrl()
                     }
 
                     dma_info[0]                  = dma_done;
-                    dma_info.range(WORD_BITS, 1) = (valid_words - 1);
+                    dma_info.range(DMA_WORD_BITS, 1) = (valid_words - 1);
 
                     {
                         HLS_DEFINE_PROTOCOL("send_dma_rsp_out");
@@ -1347,11 +1390,11 @@ void llc::ctrl()
                 else { // is_dma_write_to_resume
                     LLC_DMA_WRITE_BURST;
 
-                    word_offset_t dma_write_woffset = dma_req_in.word_offset;
+                    dma_word_offset_t dma_write_woffset = dma_req_in.word_offset;
                     dma_length_t valid_words        = dma_req_in.valid_words + 1;
                     bool misaligned;
 
-                    misaligned = (dma_write_woffset != 0 || valid_words != WORDS_PER_LINE);
+                    misaligned = (dma_write_woffset != 0 || valid_words != DMA_WORDS_PER_LINE);
 
                     if (states_buf[way] == INVALID) {
 
@@ -1365,17 +1408,11 @@ void llc::ctrl()
                     }
 
                     if (misaligned) {
-                        int word_cnt = 0;
-
-                        for (int i = 0; i < WORDS_PER_LINE; i++) {
-
+                        for (int lane = 0; lane < DMA_WORDS_PER_LINE; ++lane) {
                             HLS_UNROLL_LOOP(ON, "misaligned-dma-start-unroll");
-
-                            if (word_cnt < valid_words && i >= dma_write_woffset) {
-                                write_word(lines_buf[way], read_word(dma_req_in.line, i), i, 0,
-                                           WORD);
-                                word_cnt++;
-                            }
+                            if (lane >= dma_write_woffset && lane - dma_write_woffset < valid_words)
+                                lines_buf[way].range(32*lane+31, 32*lane) =
+                                    dma_req_in.line.range(32*lane+31, 32*lane);
                         }
                     }
                     else {
@@ -1383,7 +1420,6 @@ void llc::ctrl()
                         lines_buf[way] = dma_req_in.line;
                     }
 
-                    lines_buf[way]      = lines_buf[way];
                     dirty_bits_buf[way] = 1;
 
                     if (states_buf[way] == INVALID) {
@@ -1409,6 +1445,20 @@ void llc::ctrl()
                     dma_write_pending = false;
                 }
             }
+        }
+
+        // DMA terminal fence: single ordered acknowledge to the originating
+        // DMA requester. No lookup and no cache update. Before acknowledging,
+        // every earlier memory write-back / forward / response must have
+        // completed its handshake at the LLC boundary; the acknowledge itself
+        // is held under normal backpressure of the DMA response channel.
+        if (is_dma_fence) {
+            HLS_DEFINE_PROTOCOL("send_dma_fence_ack");
+            while (!(llc_mem_req.nb_can_put() && llc_fwd_out.nb_can_put() &&
+                     llc_rsp_out.nb_can_put()))
+                wait();
+            send_dma_rsp_out(LLC_DMA_FENCE_ACK, dma_req_in.addr, dma_req_in.line,
+                             dma_req_in.req_id, 0, 1, dma_req_in.word_offset);
         }
 
         // Complete reset/flush

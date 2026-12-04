@@ -6,6 +6,16 @@
 
 `include "cache_cfg.svh"
 
+// Rebuilt homogeneous FPGA MESI systems acknowledge recalls at retirement.
+// A legacy-generated configuration can select its original silent protocol.
+`ifndef CACHE_DMA_FENCE
+`ifdef FPGA_CACHE_MEM
+`define CACHE_DMA_FENCE 1
+`else
+`define CACHE_DMA_FENCE 0
+`endif
+`endif
+
 `ifdef ASIC
 `include "cache_def_mem_asic.sv"
 `endif
@@ -242,6 +252,11 @@
 `define RSP_DATA_DMA    3
 `define RSP_PUTACK	3
 
+// Scoped to the dedicated LLC DMA request and response channels.
+// Wire packets use the ESP NoC DMA_FENCE_REQ and DMA_FENCE_ACK opcodes.
+`define LLC_DMA_FENCE_REQ 0
+`define LLC_DMA_FENCE_ACK 1
+
 // DMA burst
 `define DMA_BURST_LENGTH_BITS 32
 
@@ -358,6 +373,7 @@
 `define L2_BRAMS_PER_LINE (`BITS_PER_LINE / 16)
 `define L2_URAMS_PER_LINE ((`BITS_PER_LINE + 71) / 72)
 `define L2_BRAMS_PER_TAG ((`L2_TAG_BITS + 8 - 1) / 8)
+`define L2_TAG_BRAM_WIDTH (`L2_BRAMS_PER_TAG * 8)
 
 //L2 REQ DEFINES
 `define L2_REQS_LOOKUP 3'b000

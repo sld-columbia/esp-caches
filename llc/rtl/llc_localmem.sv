@@ -44,7 +44,7 @@ module llc_localmem (
     
     //for following 3 use BRAM data width to aviod warnings, only copy relevant bits to output data 
     logic [`LLC_STATE_BRAM_WIDTH-1:0] rd_data_state_tmp[`LLC_NUM_PORTS][`LLC_STATE_BRAMS_PER_WAY]; 
-    logic [`LLC_TAG_BRAM_WIDTH-1:0] rd_data_tag_tmp[`LLC_NUM_PORTS][`LLC_TAG_BRAMS_PER_WAY]; 
+    logic [`LLC_TAG_BRAM_WIDTH-1:0] rd_data_tag_tmp[`LLC_NUM_PORTS][`LLC_TAG_BRAMS_PER_WAY];
     logic [`LLC_EVICT_WAY_BRAM_WIDTH-1:0] rd_data_evict_way_tmp[`LLC_EVICT_WAY_BRAMS]; 
     line_t rd_data_line_bram[`LLC_NUM_PORTS][`LLC_LINE_BRAMS_PER_WAY];
     logic [`LLC_URAMS_PER_LINE*72-1:0] rd_data_line_uram[`LLC_NUM_PORTS][`LLC_LINE_URAMS_PER_WAY];
@@ -80,8 +80,8 @@ module llc_localmem (
     //extend to the appropriate BRAM width 
     logic [3:0] wr_data_state_extended;
     assign wr_data_state_extended = {{(4-`LLC_STATE_BITS){1'b0}}, wr_data_state};
-    logic [23:0] wr_data_tag_extended;
-    assign wr_data_tag_extended = {{(24-`LLC_TAG_BITS){1'b0}}, wr_data_tag};
+    logic [`LLC_TAG_BRAM_WIDTH-1:0] wr_data_tag_extended;
+    assign wr_data_tag_extended = {{(`LLC_TAG_BRAM_WIDTH - `LLC_TAG_BITS){1'b0}}, wr_data_tag};
     logic [3:0] wr_data_evict_way_extended; 
 
     always_comb begin 
@@ -430,7 +430,7 @@ module llc_localmem (
                 end 
             end
             //tag memory 
-            //need ~15-20 bits for tag - 2048x8 BRAM
+            // Store the tag in 8-bit slices across BRAMs.
             for (j = 0; j < `LLC_TAG_BRAMS_PER_WAY; j++) begin 
                 for (k = 0; k < `LLC_BRAMS_PER_TAG; k++) begin 
                     if (`BRAM_2048_ADDR_WIDTH > (`LLC_SET_BITS - `LLC_TAG_BRAM_INDEX_BITS) + 1) begin 
@@ -693,16 +693,16 @@ module llc_localmem (
         if (`LLC_TAG_BRAMS_PER_WAY == 1) begin 
             always_comb begin
                 for (int i = 0; i < `LLC_NUM_PORTS; i++) begin 
-                    rd_data_tag[i] = rd_data_tag_tmp[i][0]; 
+                    rd_data_tag[i] = rd_data_tag_tmp[i][0][`LLC_TAG_BITS-1:0];
                 end
             end
         end else begin 
             always_comb begin
                 for (int i = 0; i < `LLC_NUM_PORTS; i++) begin 
-                    rd_data_tag[i] = rd_data_tag_tmp[i][0];
+                    rd_data_tag[i] = rd_data_tag_tmp[i][0][`LLC_TAG_BITS-1:0];
                     for (int j = 1; j < `LLC_TAG_BRAMS_PER_WAY; j++) begin 
                         if (j == set_in[(`LLC_SET_BITS-1):(`LLC_SET_BITS - `LLC_TAG_BRAM_INDEX_BITS)]) begin 
-                            rd_data_tag[i] = rd_data_tag_tmp[i][j];
+                            rd_data_tag[i] = rd_data_tag_tmp[i][j][`LLC_TAG_BITS-1:0];
                         end
                     end 
                 end
