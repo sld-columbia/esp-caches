@@ -977,7 +977,14 @@ void l2::ctrl()
         evict_way_dbg.write(evict_way_tmp);
 #endif
 
-#ifndef STRATUS_HLS
+#ifdef ESP_FPGA_CACHE_SCHEDULE
+        // PLM writes and all-way lookups share physical RAM ports. Finish the
+        // current transaction before the arbiter can retry a lookup.
+        {
+            HLS_DEFINE_PROTOCOL("l2-end-iteration");
+            wait();
+        }
+#elif !defined(STRATUS_HLS)
         wait();
 #endif
     }
@@ -1193,6 +1200,10 @@ void l2::send_rd_rsp(line_t line)
 
 void l2::send_inval(line_addr_t addr_inval, hprot_t hprot_inval)
 {
+#ifdef ESP_FPGA_CACHE_SCHEDULE
+    // Keep the coherence response behind the clocked L1 handshake.
+    HLS_DEFINE_PROTOCOL("l2-physical-invalidation-retirement");
+#endif
     SEND_INVAL;
     l2_inval_t inval_out;
     const addr_t base = addr_t(addr_inval) << OFFSET_BITS;
